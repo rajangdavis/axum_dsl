@@ -41,15 +41,92 @@ module AxumDsl
 
       # The Rust items of a service with a database, as [declaration, what, lines] triples: the declaration
       # carries the DSL line the emitter maps the lines back to (nil for the shared runtime).
+      ALL_TABLES_MASK = 0xffff_ffff_ffff_ffff
+
+      # Maps every declared table (schema + migrations, including virtual FTS5 tables) to a bit 0..63.
+      def table_index(ir)
+        names = ir["tables"].to_a.map { |t| (t.is_a?(Hash) ? t["name"] : t).to_s.downcase }
+        (ir.dig("migrations", "files") || []).each do |m|
+          m["sql"].to_s.scan(/CREATE\s+(?:VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["`]?([a-zA-Z_][a-zA-Z0-9_]*)["`]?/i) do |match|
+            names << match[0].downcase
+          end
+        end
+        names.uniq!
+        names.sort!
+        return {} if names.size > 64
+
+        names.each_with_index.to_h
+      end
+
+      # Conservative bitmask of tables written by a statement's SQL(s); 0 for read-only SELECTs, ALL_TABLES_MASK if unknown.
+      def written_tables_mask(q, table_idx)
+        sqls = q["sqls"] || [q["sql"]]
+        is_write = q["kind"] == "execute" || sqls.any? { |s| s.match?(/\b(?:INSERT|UPDATE|DELETE|REPLACE)\b/i) }
+        return 0 unless is_write
+        return ALL_TABLES_MASK if table_idx.empty?
+
+        mask = 0
+        sqls.each do |sql|
+          found = sql.scan(/\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+["`]?([a-zA-Z_][a-zA-Z0-9_]*)["`]?/i).flatten
+          return ALL_TABLES_MASK if found.empty?
+
+          found.each do |name|
+            bit = table_idx[name.downcase]
+            return ALL_TABLES_MASK unless bit
+
+            mask |= (1 << bit)
+          end
+        end
+        mask == 0 ? ALL_TABLES_MASK : mask
+      end
+
+      # Conservative bitmask of tables read by a SELECT statement; ALL_TABLES_MASK if any referenced table is unknown.
+      def read_tables_mask(sql, table_idx)
+        return ALL_TABLES_MASK if table_idx.empty? || sql.nil?
+
+        ctes = {}
+        sql.scan(/\b(?:WITH(?:\s+RECURSIVE)?|,)\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\([^)]*\))?\s+AS\b/i) { |m| ctes[m[0].downcase] = true }
+        refs = sql.scan(/\b(?:FROM|JOIN)\s+["`]?([a-zA-Z_][a-zA-Z0-9_]*)["`]?/i).flatten.map(&:downcase)
+        refs.reject! { |t| ctes[t] || t == "json_each" }
+        return ALL_TABLES_MASK if refs.empty?
+
+        mask = 0
+        refs.each do |name|
+          bit = table_idx[name]
+          return ALL_TABLES_MASK unless bit
+
+          mask |= (1 << bit)
+        end
+        mask == 0 ? ALL_TABLES_MASK : mask
+      end
+
+      # Pure single-string-arg read-only bool scalar query (e.g. Ban.banned?(ip)) eligible for table-generation memoization.
+      def cacheable_bool_query_mask(q, table_idx)
+        return nil unless q["kind"] == "query" && q["shape"] == "scalar" && q["type"] == "bool" && !q["nilable"]
+        return nil unless q["args"].size == 1 && q["args"][0][1] == "string"
+        return nil if q["hashed_args"]&.any?
+
+        sql = q["sql"].to_s
+        return nil if sql.match?(/\b(?:INSERT|UPDATE|DELETE|REPLACE|strftime|datetime|date|time|random|randomblob|CURRENT_TIMESTAMP|CURRENT_DATE|CURRENT_TIME)\b/i)
+
+        mask = read_tables_mask(sql, table_idx)
+        mask == ALL_TABLES_MASK ? nil : mask
+      end
+
       def items(ir)
         offsets = statement_offsets(ir["queries"].to_a)
+        cache = ResponseCache.used?(ir)
+        tidx = cache ? table_index(ir) : {}
         [*ir["records"].to_a.map { |r| [r, "record `#{r['name']}`", record_lines(r, eq: ir["law_record_eq"])] },
          [nil, nil, runtime_lines(ir)],
          *ir["queries"].to_a.each_with_index.map { |q, i|
            in_tx = ir["queries_in_tx"].to_a.include?(q["name"])
            outside = ir["queries_outside"].to_a.include?(q["name"])
+           wmask = cache ? written_tables_mask(q, tidx) : 0
+           rmask = cache ? cacheable_bool_query_mask(q, tidx) : nil
            [q, "#{q['kind']} `#{q['name']}`", statement_lines(q, offsets[i], wrapper: !in_tx || outside, fills: list_fills(ir, q),
-                                       law_only: ir["law_only_queries"].to_a.include?(q["name"]))]
+                                       law_only: ir["law_only_queries"].to_a.include?(q["name"]), profile: ir["profile"] == true,
+                                       write_mask: wmask, cache_read_mask: rmask)]
          }]
       end
 
@@ -116,11 +193,15 @@ module AxumDsl
         rec["fields"].select { |f| f["from"] }.map do |f|
           sub = ir["queries"].find { |x| x["name"] == f["from"] }
           args = sub["args"].map { |n, t| t == "string" ? "__row.#{n}.clone()" : "__row.#{n}" }
-          "__row.#{f['name']} = #{Db.on_name(sub)}(__c#{args.empty? ? '' : ", #{args.join(', ')}"})?;"
+          fill = "__row.#{f['name']} = #{Db.on_name(sub)}(__c#{args.empty? ? '' : ", #{args.join(', ')}"})?;"
+          f["only_if"] ? "if __row.#{f['only_if']} { #{fill} }" : fill
         end
       end
 
-      def statement_lines(q, index, wrapper: true, fills: [], law_only: false)
+      # With `profile` (set :profile, true) the statement function opens a `sql` span, named by the statement, and records the
+      # rows it returned; the wrapper opens a `db.query` span around the hand-off to a reader or the writer (db.wait
+      # inside it is the time spent in their queue).
+      def statement_lines(q, index, wrapper: true, fills: [], law_only: false, profile: false, write_mask: 0, cache_read_mask: nil)
         params = q["args"].map { |n, t| "#{n}: #{RUST.fetch(t)}" }.join(", ")
         binds =
           if q["args"].empty? then "rusqlite::params![]"
@@ -183,20 +264,98 @@ module AxumDsl
              "__out"]
           end
         args = q["args"].map(&:first).join(", ")
+        if profile
+          rows = { "list" => "__v.len() as u64", "one" => "__v.is_some() as u64", "scalar" => "1u64" }.fetch(q["shape"], "(*__v).max(0) as u64")
+          body = ["let __span = ::tracing::info_span!(target: \"profile\", \"sql\", stmt = #{AxumDsl.rstr(q['name'])}, rows = ::tracing::field::Empty);",
+                  "let __entered = __span.enter();",
+                  "let __result: rusqlite::Result<#{return_rust(q)}> = {",
+                  *body.map { |l| "    #{l}" },
+                  "};",
+                  "if let Ok(#{q["shape"] == "scalar" ? "_" : "__v"}) = &__result {",
+                  "    __span.record(\"rows\", #{rows});",
+                  "}",
+                  "drop(__entered);",
+                  "__result"]
+        end
+        note_write = write_mask != 0 ? ["    db_note_table_write(0x#{write_mask.to_s(16)}_u64);"] : []
         lines = [*sql_consts(q).zip(q["sqls"] || [q["sql"]]).map { |c, sql| "const #{c}: &str = #{AxumDsl.rstr(sql)};" },
                  "",
                  "fn #{Db.on_name(q)}(__c: &rusqlite::Connection#{params.empty? ? '' : ", #{params}"}) -> rusqlite::Result<#{return_rust(q)}> {",
+                 *note_write,
                  *body.map { |l| "    #{l}" },
                  "}"]
         if wrapper
-          lines += ["",
-                    *(law_only ? ["#[cfg_attr(not(test), allow(dead_code))]"] : []), # only a law calls it: compiled, but uncalled, in release
-                    "async fn #{Db.fn_name(q)}(#{params}) -> Result<#{return_rust(q)}, String> {",
-                    "    db_run(#{index}, #{AxumDsl.rstr(q['name'])}, move |__c| #{Db.on_name(q)}(__c#{args.empty? ? '' : ", #{args}"}))",
-                    "    .await",
-                    "}"]
+          run_call =
+            if profile
+              ["    ::tracing::Instrument::instrument(",
+               "        db_run(#{index}, #{AxumDsl.rstr(q['name'])}, move |__c| #{Db.on_name(q)}(__c#{args.empty? ? '' : ", #{args}"})),",
+               "        ::tracing::info_span!(target: \"profile\", \"db.query\", stmt = #{AxumDsl.rstr(q['name'])}),",
+               "    )",
+               "    .await"]
+            else
+              ["    db_run(#{index}, #{AxumDsl.rstr(q['name'])}, move |__c| #{Db.on_name(q)}(__c#{args.empty? ? '' : ", #{args}"}))",
+               "    .await"]
+            end
+          if cache_read_mask
+            arg_name = q["args"][0][0]
+            lines += ["",
+                      *(law_only ? ["#[cfg_attr(not(test), allow(dead_code))]"] : []),
+                      "async fn #{Db.fn_name(q)}(#{params}) -> Result<bool, AppError> {",
+                      "    static CACHE: ::std::sync::OnceLock<::std::sync::RwLock<(u64, ::std::collections::HashMap<Box<str>, bool>)>> = ::std::sync::OnceLock::new();",
+                      "    let __gen = axum_dsl_tables_version(0x#{cache_read_mask.to_s(16)}_u64);",
+                      "    if let Some(__g) = __gen {",
+                      "        let __cell = CACHE.get_or_init(|| ::std::sync::RwLock::new((0, ::std::collections::HashMap::new())));",
+                      "        let __guard = __cell.read().unwrap_or_else(|p| p.into_inner());",
+                      "        if __guard.0 == __g {",
+                      "            if let Some(&__hit) = __guard.1.get(#{arg_name}.as_str()) {",
+                      "                return Ok(__hit);",
+                      "            }",
+                      "        }",
+                      "    }",
+                      "    let __key = __gen.map(|_| #{arg_name}.clone());",
+                      "    let __val = {",
+                      *run_call.map { |l| "    #{l}" },
+                      "    }?;",
+                      "    if let (Some(__g), Some(__k)) = (__gen, __key) {",
+                      "        if axum_dsl_tables_version(0x#{cache_read_mask.to_s(16)}_u64) == Some(__g) {",
+                      "            let __cell = CACHE.get_or_init(|| ::std::sync::RwLock::new((0, ::std::collections::HashMap::new())));",
+                      "            let mut __guard = __cell.write().unwrap_or_else(|p| p.into_inner());",
+                      "            if __guard.0 != __g {",
+                      "                __guard.0 = __g;",
+                      "                __guard.1.clear();",
+                      "            }",
+                      "            if __guard.1.len() < 4096 {",
+                      "                __guard.1.insert(__k.into_boxed_str(), __val);",
+                      "            }",
+                      "        }",
+                      "    }",
+                      "    Ok(__val)",
+                      "}"]
+          else
+            lines += ["",
+                      *(law_only ? ["#[cfg_attr(not(test), allow(dead_code))]"] : []), # only a law calls it: compiled, but uncalled, in release
+                      "async fn #{Db.fn_name(q)}(#{params}) -> Result<#{return_rust(q)}, AppError> {",
+                      *hash_lines(q),
+                      *run_call,
+                      "}"]
+          end
         end
         lines
+      end
+
+      # has_secure_password: the args a statement hashes (docs/database.md, "Models") are hashed here, on tokio's blocking pool, before the
+      # writer is asked: a blank one is Rails' RecordInvalid when the model validates, else it is stored as "" (a digest that never verifies).
+      def hash_lines(q)
+        q["hashed_args"].to_a.flat_map do |n|
+          if q["validate_password"]
+            ["    if #{n}.is_empty() {",
+             "        return Err(AppError::RecordInvalid(#{AxumDsl.rstr(Db.blank_message(q['validate_password']))}.to_string()));",
+             "    }",
+             "    let #{n} = axum_dsl_bcrypt_hash(#{n}).await?;"]
+          else
+            ["    let #{n} = if #{n}.is_empty() { String::new() } else { axum_dsl_bcrypt_hash(#{n}).await? };"]
+          end
+        end
       end
 
       # The writer and reader threads, how a statement reaches a connection, and what happens at startup: open the
@@ -209,6 +368,7 @@ module AxumDsl
         wrappers = queries.any? do |q|
           !ir["queries_in_tx"].to_a.include?(q["name"]) || ir["queries_outside"].to_a.include?(q["name"])
         end
+        prof = ir["profile"] == true
         migrations = ir["migrations"]
         path =
           if db["env"]
@@ -231,77 +391,115 @@ module AxumDsl
           "type DbWrite = Box<dyn FnOnce(&mut rusqlite::Connection) + Send>;",
           "static DB_WRITER: std::sync::OnceLock<std::sync::mpsc::Sender<DbWrite>> = std::sync::OnceLock::new();",
           "",
-          "// Reads run on threads of their own, not tokio's blocking pool, as in once-campfire-rust/crates/db/src/database.rs: there a read",
-          "// that found every connection busy parked a blocking thread, while here a waiting read costs a queue entry and a reader",
-          "// that finishes takes the next read without a hand-off. One queue, DB_READERS threads, each with its own query_only connection.",
+          "// Reads run on DB_READERS dedicated reader threads, each permanently owning one query_only connection so",
+          "// Tokio HTTP workers never block on SQLite and prepared statements stay pinned to one thread; notify_one",
+          "// runs only when an idle reader is waiting.",
           "const DB_READERS: usize = 5;",
           "type DbRead = Box<dyn FnOnce(&mut rusqlite::Connection) + Send>;",
+          "#[derive(Default)]",
+          "struct DbReadState {",
+          "    jobs: std::collections::VecDeque<DbRead>,",
+          "    idle: usize,",
+          "}",
+          "#[derive(Default)]",
           "struct DbReadQueue {",
-          "    jobs: std::sync::Mutex<std::collections::VecDeque<DbRead>>,",
+          "    state: std::sync::Mutex<DbReadState>,",
           "    ready: std::sync::Condvar,",
           "}",
           "static DB_READS: std::sync::OnceLock<DbReadQueue> = std::sync::OnceLock::new();",
           "",
-          "fn db_reader(mut __c: rusqlite::Connection) {",
-          "    let queue = DB_READS.get().expect(\"the read queue is set before its readers start\");",
-          "    loop {",
-          "        let job = {",
-          "            let mut jobs = queue.jobs.lock().unwrap_or_else(|p| p.into_inner());",
-          "            loop {",
-          "                if let Some(job) = jobs.pop_front() {",
-          "                    break job;",
-          "                }",
-          "                jobs = queue.ready.wait(jobs).unwrap_or_else(|p| p.into_inner());",
-          "            }",
+          "impl DbReadQueue {",
+          "    fn push(&self, job: DbRead) {",
+          "        let wake = {",
+          "            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());",
+          "            state.jobs.push_back(job);",
+          "            state.idle > 0",
           "        };",
-          "        job(&mut __c);",
+          "        if wake {",
+          "            self.ready.notify_one();",
+          "        }",
+          "    }",
+          "",
+          "    fn next(&self) -> DbRead {",
+          "        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());",
+          "        loop {",
+          "            if let Some(job) = state.jobs.pop_front() {",
+          "                return job;",
+          "            }",
+          "            state.idle += 1;",
+          "            state = self.ready.wait(state).unwrap_or_else(|p| p.into_inner());",
+          "            state.idle -= 1;",
+          "        }",
+          "    }",
+          "}",
+          "",
+          "// A SQLite error as the app's error: a UNIQUE or PRIMARY KEY violation is RecordNotUnique, anything else Other.",
+          "// The text names the `kind` (query or transaction) and `name`, then SQLite's own message.",
+          "impl AppError {",
+          "    fn from_sqlite(kind: &str, name: &str, e: rusqlite::Error) -> AppError {",
+          "        let message = format!(\"{kind} `{name}`: {e}\");",
+          "        match e {",
+          "            rusqlite::Error::SqliteFailure(failure, _)",
+          "                if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE",
+          "                    || failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY =>",
+          "            {",
+          "                AppError::RecordNotUnique(message)",
+          "            }",
+          "            rusqlite::Error::InvalidParameterName(m) if m.starts_with(\"Validation failed: \") => AppError::RecordInvalid(m),",
+          "            _ => AppError::Other(message),",
+          "        }",
           "    }",
           "}",
           "",
           "// Sends `work` to the writer thread and waits for its answer; an error names the `kind` (query or transaction) and `name`.",
+
           "// A panic in `work` is caught on the writer thread (as a reader does), so it answers this caller and the thread lives on.",
           "async fn db_write<T: Send + 'static>(",
           "    kind: &'static str,",
           "    name: &'static str,",
           "    work: impl FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,",
-          ") -> Result<T, String> {",
+          ") -> Result<T, AppError> {",
           "    let (tx, rx) = tokio::sync::oneshot::channel();",
+          *(prof ? profile_wait("kind") : []),
           "    let job: DbWrite = Box::new(move |__c| {",
+          *(ResponseCache.used?(ir) ? ["        db_clear_table_write_mask();"] : []),
+          *(prof ? profile_job_start : []),
           "        let __out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(__c)));",
           "        let _ = tx.send(__out);",
           "    });",
           "    let Some(writer) = DB_WRITER.get() else {",
-          "        return Err(format!(\"{kind} `{name}`: the database writer is gone\"));",
+          "        return Err(AppError::Other(format!(\"{kind} `{name}`: the database writer is gone\")));",
           "    };",
           "    if writer.send(job).is_err() {",
-          "        return Err(format!(\"{kind} `{name}`: the database writer is gone\"));",
+          "        return Err(AppError::Other(format!(\"{kind} `{name}`: the database writer is gone\")));",
           "    }",
           "    match rx.await {",
-          "        Ok(Ok(out)) => out.map_err(|e| format!(\"{kind} `{name}`: {e}\")),",
-          "        Ok(Err(_)) => Err(format!(\"{kind} `{name}`: the write panicked\")),",
-          "        Err(_) => Err(format!(\"{kind} `{name}`: the database writer is gone\")),",
+          "        Ok(Ok(out)) => out.map_err(|e| AppError::from_sqlite(kind, name, e)),",
+          "        Ok(Err(_)) => Err(AppError::Other(format!(\"{kind} `{name}`: the write panicked\"))),",
+          "        Err(_) => Err(AppError::Other(format!(\"{kind} `{name}`: the database writer is gone\"))),",
           "    }",
           "}",
           "",
-          "// Runs the statement DB_STATEMENTS[index]: a read on a reader thread, a write on the writer thread; an error names the query.",
+          "// Runs the statement DB_STATEMENTS[index]: a read on a dedicated reader thread, a write on the writer thread.",
           *(wrappers ? [] : ["#[allow(dead_code)]"]),
           "async fn db_run<T: Send + 'static>(",
           "    index: usize,",
           "    name: &'static str,",
           "    work: impl FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,",
-          ") -> Result<T, String> {",
+          ") -> Result<T, AppError> {",
           "    if let (true, Some(queue)) = (DB_WRITES.get().is_some_and(|w| !w[index]), DB_READS.get()) {",
           "        let (tx, rx) = tokio::sync::oneshot::channel();",
+          *(prof ? profile_wait("\"read\"").map { |l| "    #{l}" } : []),
           "        let job: DbRead = Box::new(move |__c| {",
+          *(prof ? profile_job_start.map { |l| "    #{l}" } : []),
           "            let __out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(__c)));",
           "            let _ = tx.send(__out);",
           "        });",
-          "        queue.jobs.lock().unwrap_or_else(|p| p.into_inner()).push_back(job);",
-          "        queue.ready.notify_one();",
+          "        queue.push(job);",
           "        return match rx.await {",
-          "            Ok(Ok(out)) => out.map_err(|e| format!(\"query `{name}`: {e}\")),",
-          "            Ok(Err(_)) => Err(format!(\"query `{name}`: the read panicked\")),",
-          "            Err(_) => Err(format!(\"query `{name}`: the database reader is gone\")),",
+          "            Ok(Ok(out)) => out.map_err(|e| AppError::from_sqlite(\"query\", name, e)),",
+          "            Ok(Err(_)) => Err(AppError::Other(format!(\"query `{name}`: the read panicked\"))),",
+          "            Err(_) => Err(AppError::Other(format!(\"query `{name}`: the database reader is gone\"))),",
           "        };",
           "    }",
           "    db_write(\"query\", name, move |__c| {",
@@ -312,11 +510,16 @@ module AxumDsl
           "    .await",
           "}",
           "",
-          *(ir["transactions"] ? transaction_lines : []),
+          *(ir["transactions"] ? transaction_lines(prof) : []),
           "async fn db_open() -> Result<(), String> {",
           *path,
-          "    let mut __writer = rusqlite::Connection::open(&path).map_err(|e| format!(\"database {path}: cannot open it: {e}\"))?;",
+          "    let __flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE",
+          "        | rusqlite::OpenFlags::SQLITE_OPEN_CREATE",
+          "        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX",
+          "        | rusqlite::OpenFlags::SQLITE_OPEN_URI;",
+          "    let mut __writer = rusqlite::Connection::open_with_flags(&path, __flags).map_err(|e| format!(\"database {path}: cannot open it: {e}\"))?;",
           "    db_connection_setup(&mut __writer).map_err(|e| format!(\"database {path}: {e}\"))?;",
+          "    __writer.wal_hook(Some(db_note_wal_size)).map_err(|e| format!(\"database {path}: cannot install the WAL hook: {e}\"))?;",
           "    let (__send, __jobs) = std::sync::mpsc::channel::<DbWrite>();",
           "    std::thread::Builder::new()",
           "        .name(\"db-writer\".into())",
@@ -335,7 +538,7 @@ module AxumDsl
           "    let _ = DB_WRITER.set(__send);",
           "    __started.await.map_err(|_| format!(\"database {path}: the writer stopped during startup\"))??;",
           "    let (__wake, __woken) = std::sync::mpsc::sync_channel::<()>(1);",
-          "    let mut __checkpointer = rusqlite::Connection::open(&path).map_err(|e| format!(\"database {path}: cannot open the checkpointer connection: {e}\"))?;",
+          "    let mut __checkpointer = rusqlite::Connection::open_with_flags(&path, __flags).map_err(|e| format!(\"database {path}: cannot open the checkpointer connection: {e}\"))?;",
           "    db_connection_setup(&mut __checkpointer).map_err(|e| format!(\"database {path}: {e}\"))?;",
           "    std::thread::Builder::new()",
           "        .name(\"db-checkpointer\".into())",
@@ -347,14 +550,20 @@ module AxumDsl
           "        })",
           "        .map_err(|e| format!(\"database {path}: cannot start the checkpointer: {e}\"))?;",
           "    let _ = DB_WAKE.set(__wake);",
-          "    let _ = DB_READS.set(DbReadQueue { jobs: Default::default(), ready: Default::default() });",
+          "    let _ = DB_READS.set(DbReadQueue::default());",
           "    for _ in 0..DB_READERS {",
-          "        let mut __reader = rusqlite::Connection::open(&path).map_err(|e| format!(\"database {path}: cannot open a reader connection: {e}\"))?;",
+          "        let mut __reader = rusqlite::Connection::open_with_flags(&path, __flags).map_err(|e| format!(\"database {path}: cannot open a reader connection: {e}\"))?;",
           "        db_connection_setup(&mut __reader).map_err(|e| format!(\"database {path}: {e}\"))?;",
           "        __reader.pragma_update(None, \"query_only\", true).map_err(|e| format!(\"database {path}: cannot make a reader query_only: {e}\"))?;",
           "        std::thread::Builder::new()",
           "            .name(\"db-reader\".into())",
-          "            .spawn(move || db_reader(__reader))",
+          "            .spawn(move || {",
+          "                let queue = DB_READS.get().expect(\"the read queue is set before its readers start\");",
+          "                loop {",
+          "                    let job = queue.next();",
+          "                    job(&mut __reader);",
+          "                }",
+          "            })",
           "            .map_err(|e| format!(\"database {path}: cannot start a reader: {e}\"))?;",
           "    }",
           *(ResponseCache.used?(ir) ? [ResponseCache.open_line(ir)] : []),
@@ -367,11 +576,11 @@ module AxumDsl
           "// the database file and is set once in db_startup). The statement cache holds every declared statement,",
           "// at least rusqlite's default of 16, so prepare_cached never evicts one it will need again.",
           "fn db_connection_setup(__c: &mut rusqlite::Connection) -> Result<(), String> {",
-          "    __c.execute_batch(\"PRAGMA synchronous=NORMAL; PRAGMA cache_size=2000; PRAGMA journal_size_limit=67108864;\")",
+          "    __c.busy_timeout(std::time::Duration::from_millis(5000))",
+          "        .map_err(|e| format!(\"database: cannot set busy_timeout: {e}\"))?;",
+          "    __c.execute_batch(\"PRAGMA synchronous=NORMAL; PRAGMA cache_size=-32000; PRAGMA temp_store=MEMORY; PRAGMA journal_size_limit=67108864;\")",
           "        .map_err(|e| format!(\"database: cannot set the connection pragmas: {e}\"))?;",
           "    __c.set_prepared_statement_cache_capacity(#{[16, statement_offsets(queries).last].max});",
-          "    __c.wal_hook(Some(db_note_wal_size))",
-          "        .map_err(|e| format!(\"database: cannot install the WAL hook: {e}\"))?;",
           *(Sanitize.attachable_ids_sql?(ir) ? [
             "    // SQL function `action_text_attachable_ids(html, 'User')`: a JSON array of the ids the sgids of a body's",
             "    // <action-text-attachment>s name (docs/database.md).",
@@ -385,7 +594,7 @@ module AxumDsl
           "    Ok(())",
           "}",
           "",
-          *checkpoint_lines(ResponseCache.used?(ir)),
+          *checkpoint_lines(ResponseCache.used?(ir), table_index(ir).size),
           "fn db_startup(__c: &mut rusqlite::Connection) -> Result<(), String> {",
           "    __c.execute_batch(\"PRAGMA journal_mode=WAL;\")",
           "        .map_err(|e| format!(\"database: cannot set journal_mode=WAL: {e}\"))?;",
@@ -422,9 +631,22 @@ module AxumDsl
         ]
       end
 
+      # `set :profile, true`: a `db.wait` span opens where a job is queued and closes where it starts, so its length is the
+      # time spent waiting for a reader or the writer; the job then runs inside the span that queued it, which is what
+      # puts the `sql` spans of a transaction's statements under the transaction. `kind` is the Rust expression of the field.
+      def profile_wait(kind)
+        ["    let __parent = ::tracing::Span::current();",
+         "    let __wait = ::tracing::info_span!(target: \"profile\", \"db.wait\", kind = #{kind});"]
+      end
+
+      def profile_job_start
+        ["        drop(__wait);",
+         "        let __entered = __parent.enter();"]
+      end
+
       # The transaction helper, written only into a crate whose bodies open `transaction do ... end`: an
       # unused private fn would be dead code, and the generated crate builds with warnings denied.
-      def transaction_lines
+      def transaction_lines(prof = false)
         ["// Runs `work` on the writer thread inside a SQLite transaction, opened IMMEDIATE so a write never",
          "// starts as a reader that cannot upgrade (as Rails does, once-campfire-rust/crates/db/src/database.rs): it",
          "// commits when `work` returns Ok and rolls back when it returns Err (dropping the transaction; a panic unwinds",
@@ -432,14 +654,17 @@ module AxumDsl
          "async fn db_tx<T: Send + 'static>(",
          "    name: &'static str,",
          "    work: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,",
-         ") -> Result<T, String> {",
-         "    db_write(\"transaction\", name, move |__c| {",
+         ") -> Result<T, AppError> {",
+         *(prof ? ["    ::tracing::Instrument::instrument(",
+                   "        db_write(\"transaction\", name, move |__c| {"] : ["    db_write(\"transaction\", name, move |__c| {"]),
          "        let mut __tx = __c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;",
          "        let __out = work(&__tx)?;",
          "        __tx.commit()?;",
          "        db_after_write(__c);",
          "        Ok::<T, rusqlite::Error>(__out)",
-         "    })",
+         *(prof ? ["        }),",
+                   "        ::tracing::info_span!(target: \"profile\", \"db.tx\", stmt = name),",
+                   "    )"] : ["    })"]),
          "    .await",
          "}",
          ""]
@@ -448,8 +673,78 @@ module AxumDsl
       # Checkpoints off the committing request, adapted from once-campfire-rust/crates/db/src/database.rs, run
       # after each write on the writer thread: every connection's WAL hook (which replaces the per-commit auto-checkpoint) notes the WAL size, a
       # write that committed wakes a checkpointer thread per 1,000 pages, and at 10,000 runs RESTART itself.
-      def checkpoint_lines(cache)
-        ["// Checkpoints run off the committing request (once-campfire-rust/crates/db/src/database.rs, measured in",
+      def checkpoint_lines(cache, table_count = 0)
+        table_gen =
+          if cache
+            n = [table_count, 1].max
+            [
+              "// Per-table monotonic generations: own commits bump only the bits written in that transaction;",
+              "// external commits (detected by db-cache-observer) bump every table.",
+              "const DB_TABLE_GEN_COUNT: usize = #{n};",
+              "static DB_TABLE_GENS: [std::sync::atomic::AtomicU64; DB_TABLE_GEN_COUNT] = [const { std::sync::atomic::AtomicU64::new(1) }; DB_TABLE_GEN_COUNT];",
+              "thread_local! {",
+              "    static DB_TX_WRITE_MASK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };",
+              "}",
+              "#[allow(dead_code)]",
+              "fn db_clear_table_write_mask() {",
+              "    DB_TX_WRITE_MASK.with(|m| m.set(0));",
+              "}",
+              "#[allow(dead_code)]",
+              "fn db_note_table_write(mask: u64) {",
+              "    DB_TX_WRITE_MASK.with(|m| m.set(m.get() | mask));",
+              "}",
+              "#[allow(dead_code)]",
+              "fn db_table_gen_bump(mask: u64) {",
+              "    let mut bits = mask;",
+              "    while bits != 0 {",
+              "        let i = bits.trailing_zeros() as usize;",
+              "        if i >= DB_TABLE_GEN_COUNT {",
+              "            break;",
+              "        }",
+              "        DB_TABLE_GENS[i].fetch_add(1, std::sync::atomic::Ordering::Release);",
+              "        bits &= bits - 1;",
+              "    }",
+              "}",
+              "#[allow(dead_code)]",
+              "fn db_table_gen_bump_all() {",
+              "    for gen in &DB_TABLE_GENS {",
+              "        gen.fetch_add(1, std::sync::atomic::Ordering::Release);",
+              "    }",
+              "}",
+              "#[allow(dead_code)]",
+              "fn db_table_gen_commit() {",
+              "    let mask = DB_TX_WRITE_MASK.with(|m| m.replace(0));",
+              "    if mask == 0 || mask == u64::MAX {",
+              "        db_table_gen_bump_all();",
+              "    } else {",
+              "        db_table_gen_bump(mask);",
+              "    }",
+              "}",
+              "#[allow(dead_code)]",
+              "fn axum_dsl_tables_version(mask: u64) -> Option<u64> {",
+              "    let cache = AXUM_DSL_CACHE.get()?;",
+              "    if mask == 0 || mask == u64::MAX {",
+              "        return Some(cache.generation.load(std::sync::atomic::Ordering::Acquire));",
+              "    }",
+              "    let mut sum = 0u64;",
+              "    let mut bits = mask;",
+              "    while bits != 0 {",
+              "        let i = bits.trailing_zeros() as usize;",
+              "        if i >= DB_TABLE_GEN_COUNT {",
+              "            return Some(cache.generation.load(std::sync::atomic::Ordering::Acquire));",
+              "        }",
+              "        sum = sum.wrapping_add(DB_TABLE_GENS[i].load(std::sync::atomic::Ordering::Acquire));",
+              "        bits &= bits - 1;",
+              "    }",
+              "    Some(sum)",
+              "}",
+              ""
+            ]
+          else
+            []
+          end
+        [*table_gen,
+         "// Checkpoints run off the committing request (once-campfire-rust/crates/db/src/database.rs, measured in",
          "// plans/perf-attribution.md): the WAL hook below replaces SQLite's auto-checkpoint and only notes the WAL size.",
          "const DB_AUTOCHECKPOINT_PAGES: i32 = 1000;",
          "const DB_WAL_LIMIT_PAGES: i32 = 10_000;",
@@ -460,31 +755,32 @@ module AxumDsl
          "static DB_CHECKPOINT_RUNNING: std::sync::Mutex<()> = std::sync::Mutex::new(());",
          "",
          "// SQLite calls this only for a commit that wrote frames, so a write that changed nothing (an UPDATE whose",
-         "// WHERE matched no row) does not move the response cache's generation.",
+         "// WHERE matched no row) leaves DB_WAL_PAGES at 0 and does not move the response cache's generation.",
          "fn db_note_wal_size(_: &mut rusqlite::hooks::Wal, pages: std::os::raw::c_int) -> rusqlite::Result<()> {",
-         *(cache ? ["    axum_dsl_cache_note_commit();"] : []),
          "    DB_WAL_PAGES.store(pages, std::sync::atomic::Ordering::Relaxed);",
          "    Ok(())",
          "}",
          "",
-         "// After a write on `__c`: wake the checkpointer per 1,000 pages the WAL grew, RESTART it past 10,000.",
+         "// After a write on `__c`: note the commit for the response cache (once, syncing the observer), wake the checkpointer",
+         "// per 1,000 pages the WAL grew, and RESTART it past 10,000.",
          "fn db_after_write(__c: &rusqlite::Connection) {",
-         "    match DB_WAL_PAGES.swap(0, std::sync::atomic::Ordering::Relaxed) {",
-         "        0 => {}",
-         "        pages if pages >= DB_WAL_LIMIT_PAGES => {",
-         "            let _running = DB_CHECKPOINT_RUNNING.lock().unwrap_or_else(|p| p.into_inner());",
-         "            db_checkpoint(__c, \"RESTART\");",
+         "    let pages = DB_WAL_PAGES.swap(0, std::sync::atomic::Ordering::Relaxed);",
+         "    if pages == 0 {",
+         "        return;",
+         "    }",
+         *(cache ? ["    axum_dsl_cache_note_commit();", "    db_table_gen_commit();"] : []),
+         "    if pages >= DB_WAL_LIMIT_PAGES {",
+         "        let _running = DB_CHECKPOINT_RUNNING.lock().unwrap_or_else(|p| p.into_inner());",
+         "        db_checkpoint(__c, \"RESTART\");",
+         "    } else {",
+         "        let woken_at = DB_WOKEN_AT.load(std::sync::atomic::Ordering::Relaxed);",
+         "        if pages < woken_at {",
+         "            DB_WOKEN_AT.store(0, std::sync::atomic::Ordering::Relaxed); // the WAL restarted",
          "        }",
-         "        pages => {",
-         "            let woken_at = DB_WOKEN_AT.load(std::sync::atomic::Ordering::Relaxed);",
-         "            if pages < woken_at {",
-         "                DB_WOKEN_AT.store(0, std::sync::atomic::Ordering::Relaxed); // the WAL restarted",
-         "            }",
-         "            let woken_at = DB_WOKEN_AT.load(std::sync::atomic::Ordering::Relaxed);",
-         "            // While a checkpoint is still due (the channel is full), the next write tries again.",
-         "            if pages - woken_at >= DB_AUTOCHECKPOINT_PAGES && DB_WAKE.get().is_some_and(|w| w.try_send(()).is_ok()) {",
-         "                DB_WOKEN_AT.store(pages, std::sync::atomic::Ordering::Relaxed);",
-         "            }",
+         "        let woken_at = DB_WOKEN_AT.load(std::sync::atomic::Ordering::Relaxed);",
+         "        // While a checkpoint is still due (the channel is full), the next write tries again.",
+         "        if pages - woken_at >= DB_AUTOCHECKPOINT_PAGES && DB_WAKE.get().is_some_and(|w| w.try_send(()).is_ok()) {",
+         "            DB_WOKEN_AT.store(pages, std::sync::atomic::Ordering::Relaxed);",
          "        }",
          "    }",
          "}",

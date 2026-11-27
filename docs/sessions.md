@@ -4,7 +4,7 @@ _See also: [README](../README.md), [The DSL](dsl.md), [The body language](body-l
 
 A service can sign people in without a line of Rust of the app's own. Cookies, session tokens, password
 hashing, a per-request "current user" and a cross-site guard are the compiler's: each is Rust it writes into
-the emitted crate, only when the file uses it. `examples/login.axum.rb` is the worked example (it is shaped
+the emitted crate, only when the file uses it. `examples/login/config/application.rbst` is the worked example (it is shaped
 like Campfire's login: a `sessions` table, a random token, a signed cookie holding the token, logout that
 deletes both), and `make e2e-login` drives it.
 
@@ -19,12 +19,12 @@ end
 
 post "/session", params: :Login do
   user = user_by_email(email: params[:email])
-  return halt(401, "bad login") if user.nil? || !Bcrypt.verify(params[:password], user.password_digest)
+  return render plain: "bad login", status: :unauthorized if user.nil? || !Bcrypt.verify(params[:password], user.password_digest)
   token = random_token
   started = start_session(token: token, user_id: user.id, ip: request_ip, agent: user_agent)
-  return halt(500, "the session was not started") if started != 1
+  return render plain: "the session was not started", status: :internal_server_error if started != 1
   set_cookie :session_token, token, http_only: true, same_site: :lax, permanent: true
-  redirect("/me")
+  redirect_to("/me")
 end
 
 use_layer :fetch_metadata
@@ -56,7 +56,7 @@ or `set_cookie` call may give `format:` to use the other one for that cookie.
 - `delete_cookie :name` is a statement of a route body that tells the browser to drop the cookie (`Max-Age=0`).
 
 A `set_cookie` or `delete_cookie` goes on the response the route ends in, as `status` and `headers` do: they are
-statements of a route body, so a `return` earlier in the body (`return halt(401)` included) answers without the cookies set before it.
+statements of a route body, so a `return` earlier in the body (`return head :unauthorized` included) answers without the cookies set before it.
 
 The signed forms are behind a seam, `AxumDsl::Cookies` (`lib/axum_dsl/cookies.rb`), the way the SQLite backend is
 behind `Db`: a format is a module with `deps` (its Cargo.toml lines) and `items` (its `sign` and `verify`
@@ -129,7 +129,7 @@ only reads or writes plain cookies. They are added only when a body uses them.
 
 ## Rails signed IDs
 
-`rails_signed_id(token, purpose: "user/avatar", secret: :secret_key)` verifies a Rails 8
+`find_signed(token, purpose: "user/avatar", secret: :secret_key)` (and `find_signed!`, which raises InvalidSignature) verifies a Rails 8
 `ActiveRecord::Base#signed_id` value without the Rails gems, and returns its integer id (`nil` for any
 failure). Rails 8.2's `signed_id_verifier` is `ActiveRecord.message_verifiers["active_record/signed_id"]`:
 the key is `ActiveSupport::KeyGenerator#generate_key("active_record/signed_id", 64)` over SECRET_KEY_BASE
@@ -158,6 +158,7 @@ and an `exp` now or in the past is nil. The crates are `hmac` 0.12,
   `use_layer :trace, forwarded: true` (which already says a proxy is trusted), the first
   `X-Forwarded-For` entry comes first, when it is not empty. Rails' `ActionDispatch::RemoteIp` reads the header from a private or
   loopback proxy the same way, so `request.remote_ip` is the visitor's address rather than the proxy's.
+  `request.get?`, `request.head?` and `request.remote_ip` are the Rails spellings of the method tests and of this address.
   `set :trust_forwarded_for` trusts only this header: it turns on no request log, and `request_base_url` still
   ignores `X-Forwarded-Host` and `X-Forwarded-Proto`.
 - `request_base_url` is Rails' `request.base_url`: the scheme and host (with any port) the request was
@@ -181,8 +182,8 @@ a `current` body does not receive the method.
 ## `current`
 
 `current :user, returns: :User? do ... end` declares a value that belongs to one request. The block is a body like
-a route's without `params`: it may call queries, `cookie`, `request_ip`, helpers, and the `current`s declared above
-it. A route or a `before` filter reads it with `current(:user)`; a helper cannot. `returns:` is what a query's
+a route's without `params`: it may call queries, `cookie`, `request_ip`, helpers, and other `current`s,
+declared above or below it (a `current` that reaches itself is refused). A route or a `before` filter reads it with `current(:user)`; a helper cannot. `returns:` is what a query's
 `returns:` is (`:Record?`, `list(:Record)` or a scalar).
 
 It is computed at most once per request, on the first read, however many filters and the route read it: the
@@ -230,23 +231,28 @@ flash cookie: "_campfire_session",
 
 patch "/account" do
   ...
-  redirect("/account/edit", notice: :notice_saved)   # Set-Cookie: _campfire_session=<token>.notice_saved
+  redirect_to("/account/edit", notice: :notice_saved)   # Set-Cookie: _campfire_session=<token>.notice_saved
 end
 
 get "/account/edit" do
   flash = take_flash                                 # Set-Cookie: _campfire_session=<token>
-  render :account_edit, locals: { flash_on: flash.on, flash_alert: flash.alert, flash_text: flash.text }
+  render :account_edit, locals: { flash: flash }
 end
 ```
 
 - The declaration lists every message the service can show. A key is the cookie's `.<key>` suffix and is snake_case;
-  `redirect(path, notice: :key)` and `redirect(path, alert: :key)` name one, and a key the declaration does not list
+  `redirect_to(path, notice: :key)` and `redirect_to(path, alert: :key)` name one, and a key the declaration does not list
   under that kind is refused. A redirect carries one message, and replaces one already waiting.
 - `take_flash` is Rails reading the flash: a `Flash::Message` record (`on`, `alert`, `key`, `text`; false and empty when nothing
   waits), and the bare token written back so the message shows once. A route that never calls it leaves the cookie as
   it came, as Rails keeps a flash nothing read: `/` redirecting on to a room passes the alert to that room's page.
-- The locals stay explicit: the view gets `flash_on`/`flash_text` from the route, so each value can be traced to the
-  `take_flash` that read it. The cookie is written as `set_cookie name, value, signed: false` writes it.
+- The Flash is one explicit local, `flash:`, and the layout reads its fields (`{% if flash.on %}`, `{% if flash.alert %}`,
+  `{{ flash.text }}`), so the page that consumed the flash is the route that passes it: `locals: { flash: take_flash }`.
+  A route that passes none gets the layout's `view_local :flash do no_flash end`, the empty record, which reads and writes
+  no cookie. The expression is bound once ahead of the markup, so the cookie is read and written once however many fields
+  the view reads. The cookie is written as `set_cookie name, value, signed: false` writes it.
+- `no_flash` is the empty record; `flash_now(alert: "text")` (or `notice:`) is Rails' `flash.now`, a message for this render
+  only, passed as `locals: { flash: flash_now(alert: "...") }`. Neither touches the cookie, so a flash waiting there is left as it was.
 - Both need `cookies secret:` and run in a route (a def a route calls included).
 
 ## Named `before` filters, `skip:` and `required:`
@@ -254,8 +260,8 @@ end
 A `before` filter runs for every route, as a router layer. Give it a name and a route can opt out:
 
 ```ruby
-before :authenticate do
-  return redirect("/session/new") if current(:user).nil?
+before_action :authenticate do
+  return redirect_to("/session/new") if current(:user).nil?
   "continue"
 end
 
@@ -269,7 +275,7 @@ get "/rooms/lobby" do
 end
 ```
 
-`before do ... end` stays the anonymous filter. A duplicate name is refused. `skip:` is a list of names and
+`before_action do ... end` stays the anonymous filter. A duplicate name is refused. `skip:` is a list of names and
 says which filters that route does not run; skipping a name no `before` declares is refused. The filter is
 still a layer, so the skip list is matched at run time: the emitted middleware compares the request's method
 and URI path with each route that skips it (a `{name}` segment in the route path matches a non-empty
@@ -307,6 +313,8 @@ body, a `current` body and any other filter keep the nil-able type, so the guard
 `Bcrypt.hash(plain)` is a string at cost 12, Rails' default. Both run under `tokio::task::spawn_blocking`, since
 bcrypt is CPU-heavy, so a body that calls one is async. It is a compiler built-in, so it needs no `use_bindings`;
 `Bcrypt.anything_else` is refused, and a binding may not take the module name. The crate is `bcrypt` 0.17.
+A model's `has_secure_password` hashes with the same function, and its `lookup:` makes `authenticate_<model>_by(...)` one verify against a dummy digest
+when no row is found ([database](database.md), "Secure passwords").
 
 ## `use_layer :fetch_metadata`
 

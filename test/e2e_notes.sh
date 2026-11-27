@@ -1,20 +1,20 @@
 #!/bin/sh
-# L5 end to end for the SQLite service the DSL generates from examples/notes.axum.rb: start it on a fresh
+# L5 end to end for the SQLite service the DSL generates from examples/notes/config/application.rbst: start it on a fresh
 # database (DATABASE_PATH), add two notes, list them (as JSON and, through a `{% for %}` view, as a page), fetch one, ask for a missing one, delete one; then stop
 # it, start it again on the same file and check that the notes are still there (the migration is not applied
 # a second time, or its CREATE TABLE would stop the server). Last, a second tiny service whose record has a
 # field its query does not select must refuse to start and name the DSL line. Exit zero only when every
 # check passed. Needs curl and ruby.
 # usage: sh test/e2e_notes.sh [CRATE_DIR]      (default /tmp/axum_dsl_notes-out)
-# Build the crate first:  ruby exe/axum_dsl build examples/notes.axum.rb -o /tmp/axum_dsl_notes-out
+# Build the crate first:  ruby exe/axum_dsl build examples/notes/config/application.rbst -o /tmp/axum_dsl_notes-out
 set -eu
 
 dir=${1:-/tmp/axum_dsl_notes-out}
 here=$(cd "$(dirname "$0")" && pwd)
 exe="$here/../exe/axum_dsl"
 host=127.0.0.1
-port=8084        # examples/notes.axum.rb: `set :port, 8084`
-name=notes       # examples/notes.axum.rb: `server "notes"` names the crate, so names this binary
+port=8084        # examples/notes/config/application.rbst: `set :port, 8084`
+name=notes       # examples/notes/config/application.rbst: `server "notes"` names the crate, so names this binary
 base="http://$host:$port"
 
 fail() { echo "FAIL: $1"; exit 1; }
@@ -68,7 +68,7 @@ req() {
 
 if listening; then
 	echo "FAIL: something is already listening on $host:$port, so the service under test cannot bind it."
-	echo "      examples/notes.axum.rb fixes the port with \`set :port, 8084\`, and this test has no other."
+	echo "      examples/notes/config/application.rbst fixes the port with \`set :port, 8084\`, and this test has no other."
 	exit 1
 fi
 

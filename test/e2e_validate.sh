@@ -1,5 +1,5 @@
 #!/bin/sh
-# L5 end to end for the axum service the DSL generates from examples/validate.axum.rb: start it, speak
+# L5 end to end for the axum service the DSL generates from examples/validate/config/application.rbst: start it, speak
 # HTTP to it, and check the one thing that example exists for -- that the compiler's own field
 # constraints run. Every field of its params block carries a constraint, so the generated check() (see
 # lib/axum_dsl/emit.rb: checked?, check_impl, field_checks) runs before the body and answers 400 with a
@@ -13,13 +13,13 @@
 # check passed.
 # Needs curl.
 # usage: sh test/e2e_validate.sh [CRATE_DIR]      (default /tmp/axum_dsl_validate-out)
-# Build the crate first:  ruby exe/axum_dsl build examples/validate.axum.rb -o /tmp/axum_dsl_validate-out
+# Build the crate first:  ruby exe/axum_dsl build examples/validate/config/application.rbst -o /tmp/axum_dsl_validate-out
 set -eu
 
 dir=${1:-/tmp/axum_dsl_validate-out}
 host=127.0.0.1
-port=8093       # examples/validate.axum.rb: `set :port, 8093` (add.axum.rb holds 8080, so the two differ)
-name=validator  # examples/validate.axum.rb: `server "validator"` names the crate, so names this binary
+port=8093       # examples/validate/config/application.rbst: `set :port, 8093` (add.axum.rb holds 8080, so the two differ)
+name=validator  # examples/validate/config/application.rbst: `server "validator"` names the crate, so names this binary
 base="http://$host:$port"
 
 fail() { echo "FAIL: $1"; exit 1; }
@@ -165,7 +165,7 @@ trap 'exit 129' HUP
 # a reason to test somebody else's service.
 if listening; then
 	echo "FAIL: something is already listening on $host:$port, so the service under test cannot bind it."
-	echo "      examples/validate.axum.rb fixes the port with \`set :port, 8093\`, and this test has no other."
+	echo "      examples/validate/config/application.rbst fixes the port with \`set :port, 8093\`, and this test has no other."
 	echo "      Nothing was started by this test. Stop what holds $host:$port and run it again."
 	exit 1
 fi

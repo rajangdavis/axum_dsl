@@ -22,7 +22,7 @@ get "/search", params: :SearchParams, description: "Search the notes" do
   json(params[:limit] || 10)
 end
 
-before do
+before_action do
   content_type(:json)
 end
 ```
@@ -50,9 +50,31 @@ end
   (see Path params below); without such a model `show`/`edit`/`update`/`destroy` need a
   `params:` group with an `id` field `in: :path`. The resource declares `rooms_path`, `room_path(id)`,
   `new_room_path`, `edit_room_path(id)` and their `_url` forms. `scope path: "rooms/opens" do ... end`
-  prefixes the routes in its block, and blocks nest. Nested `resources` are not implemented yet, and
-  `create`/`update` take a form group only through an explicit route (Track RB4).
-- **Path params of a resource are derived** (Track RR6). `resources :rooms` captures `:id` on its member routes; the
+  prefixes the routes in its block, and blocks nest; `as:` (`scope path: "account", as: :account do ... end`) prefixes the
+  helpers' names as Rails does, so `resources :users, only: %i[update destroy]` there declares `account_user_path` and a
+  top-level `resources :users, only: [:show]` can have `user_path`. `cache:` and `skip:` (the `before` filters its routes do not
+  run) apply to every route, `cache:` also as a hash by action (`cache: { index: :private }`), and `skip:` too (`skip: { new: [:authenticate], create: [:authenticate] }`
+  skips the filter for those two actions only). `actions: { create: :test_notification }` names the def an action reaches when it is not named for it.
+  **Nesting.** A `resources` block may hold `resources`/`resource`: `resources :rooms do resources :messages end` answers `/rooms/:room_id/messages`
+  and `/rooms/:room_id/messages/:id`, with the helpers `room_messages_path(room_id)` and `room_message_path(room_id, id)`. The parent's
+  `:room_id` is derived from the parent model's primary key just as a member `:id` is (a group may leave the `field :room_id` line out);
+  without a model for the parent table the child's `params:` group declares it. The child's controller is its own (`resources :messages` is
+  Messages), and a parent that only holds children is `only: []`. Nesting is as deep as the block is.
+  **Modules.** `scope path: "rooms", as: :rooms, module: "rooms" do resources :opens end` gives `/rooms/opens/:id`
+  reaching `Rooms::Opens`, with the helpers `rooms_open_path(id)` and `new_rooms_open_path`. `module:` alone (`scope module: "accounts" do ... end`)
+  prefixes the controller only, and a `controller:` written inside it is relative to the module (`get "/x", controller: "Users"` reaches
+  `Accounts::Users`), as in Rails; `scope` takes `path:` and/or `module:`.
+  `namespace :rooms do resources :opens end` is shorthand for the `scope path: "rooms", as: :rooms, module: "rooms"` above.
+- **Singular resources and extra routes.** `resource :account, only: %i[edit update]` is Rails' singular resource: no
+  `index` and no `:id`, so `show`, `new`, `create`, `edit`, `update` and `destroy` are at `/account` (`/account/new`,
+  `/account/edit`), `update` answers PATCH and PUT, and `controller:` defaults to the plural of the name (Accounts);
+  `params:`, `description:`, `cache:` and `skip:` take one value for every action or a hash by action. Its helpers are
+  `account_path`, `new_account_path`, `edit_account_path` and their `_url` forms. Extra routes of a `resources` go in its block,
+  as in Rails: `resources :searches, only: %i[create index] do collection do delete :clear end end` adds
+  `DELETE /searches/clear` (the controller's `clear` def, helper `clear_searches_path`) and `member do get :preview end` adds
+  `GET /searches/:id/preview` (`preview_search_path(id)`, the `:id` derived as the resource's is). A route in `collection`/`member`
+  takes `params:`, `description:`, `skip:`, `cache:` and `action:` for a def of another name.
+- **Path params of a resource are derived.** `resources :rooms` captures `:id` on its member routes; the
   type is the `id` (primary key) column of the table of the model declared `model :Room, table: :rooms`. Nothing is read
   from the URL or guessed from a plural: the resource name is the table name, unless `model:` names the model
   (`resources :bots, model: :User` for the bots, which are rows of `users`; `namespace :rooms do resources :opens, model: :Room end`
@@ -88,8 +110,8 @@ end
 - **Field types** are `:string :i32 :i64 :f64 :bool`, lists (`:string_list`, `:i64_list`, `:f64_list`,
   also written `list(:string)`, `list(:i64)`, `list(:f64)`), typed maps with string keys and one value
   type (`map(:i64)`, `map(:string)`, `map(:f64)`, `map(:bool)`, `map(list(:string))`, `map(map(:i64))`),
-  a list of objects (`list(:Address)`), and a nested object: name another `params` declared above
-  (`field :address, :Address`) and read it in the body as `address.city`; an `optional: true` object is
+  a list of objects (`list(:Address)`), and a nested object: name another `params`, declared above or below
+  (`field :address, :Address`; a group that reaches itself is refused) and read it in the body as `address.city`; an `optional: true` object is
   read nil-safely as `address&.city`. `format:` (`:uri :email :date_time :date :uuid :hostname :ipv4
   :ipv6`) is advice to the client and is not checked by the service. A map is a Rust `BTreeMap`, so keys
   come back sorted, and maps are read-only. `:upload` is a file chosen in a browser form (see Uploads below):
@@ -124,10 +146,10 @@ end
   `active_storage_attachments` rows are the app's own `execute` statements (`key`, `filename`, `content_type`,
   `byte_size: avatar.size`, `checksum: avatar.checksum`), in a `transaction` if they must go together; `store` is an
   `await` that fails the request (the `error` filter, else 500) when the write fails. No width or height is read from
-  an image and no variant is made. `examples/upload.axum.rb` is a complete service; `Upload` cannot name a params group.
+  an image and no variant is made. `examples/upload/config/application.rbst` is a complete service; `Upload` cannot name a params group.
 - **Response helpers.** `text(s)` and `html(s)` answer a string (the first as `text/plain`, the second
-  as `text/html`); `json(value)` serialises the value as JSON; `redirect("/path")` answers a 302 Found
-  (`redirect(path, status: 303)` names another redirect status: 301, 302, 303, 307 or 308); its path is
+  as `text/html`); `json(value)` serialises the value as JSON; `redirect_to("/path")` answers a 302 Found
+  (`redirect_to(path, status: 303)` names another redirect status: 301, 302, 303, 307 or 308); its path is
   a literal of visible ASCII (0x20-0x7E, or a tab) with no leading or trailing whitespace, or a literal
   interpolating only numbers, bools or a `url_encode(...)` call, because it becomes the `Location` header. In a route, a `before`
   or a `current` body, a path starting with `/` is written as an absolute URL, as Rails' `redirect_to`
@@ -135,7 +157,7 @@ end
   under `use_layer :trace, forwarded: true`) in front of the path. The response has an empty body and `Content-Type: text/html; charset=utf-8`, as Rails' `redirect_to` does.
   A body may not combine `status(...)` with a helper's `status:`;
   `render :signup, locals: { ... }` answers with a view (see below and [Views](views.md)); and
-  `halt(status, body)` stops with that status (or `halt(status)` with no body); `head(status)` is Rails'
+  `render plain: body, status: :created` is Rails' plain-text render (as `text(body, status: ...)`); `halt(status, body)` and `halt(status)` are the old spellings and are refused; `head(status)` is Rails'
   `head :forbidden` from an action: an empty `text/html` response that `:rack_defaults` still refreshes the
   session cookies on, even for a 4xx. They are values, so they
   can be the body's last expression. `text`, `html`, `json` and `render` also take `status: 401` and
@@ -164,13 +186,13 @@ end
   `authenticity_token`) and `{{ asset_path "campfire.css" }}` (the fingerprinted URL of a file under a
   `static ... digest: true` mount) — and the logic stays in the route body.
   `set :layout, :app` gives every render a layout, `render :x, layout: :other` overrides it and
-  `layout: nil` opts out; `locals:` must name exactly the markers' names, minus `yield` (and the
+  `layout: false` opts out; `locals:` must name exactly the markers' names, minus `yield` (and the
   `{{ csrf_token }}`/`{{ asset_path ... }}` markers, which read no local). A page whose
   `{{ }}` belongs to a client framework (Vue, Handlebars, a `<template>` an SPA clones) is not a view but
   a static asset, because the browser evaluates the data inside the live template and HTML escaping cannot
   prevent it. See [Views](views.md).
-- **Filters.** `before do ... end` runs for every route (a content type, a guard); a filter whose body ends in a
-  response helper answers the request itself, and one that ends in a plain value passes it on. `before
+- **Filters.** `before_action do ... end` runs for every route (a content type, a guard); a filter whose body ends in a
+  response helper answers the request itself, and one that ends in a plain value passes it on. `before_action
   :authenticate do ... end` names the filter, and a route opts out with `skip: [:authenticate]`: the filter
   still layers the router, and the emitted layer compares the request's method and path with the skipping
   routes. A duplicate name, and a skip of a name no `before` declares, are refused. A skip that could also
@@ -179,7 +201,8 @@ end
   filter, and refuses a route that skips it and still reads the current. `not_found do ... end` answers a
   request that matched no route (axum's fallback); `not_found skip: [:authenticate] do ... end` lets such a request
   bypass the named filters, as Rails routes a request before any controller filter (an unknown path is a 404 even
-  signed out). `error do ... end` answers a route body that raised;
+  signed out). In a controller, `skip_before_action :authenticate, only: [...], except: [...]` is Rails' own for a
+  filter `application_controller do` declares (see [Controllers](controllers.md)). `error do ... end` answers a route body that raised;
   without one, the raised message becomes a plain 500.
 - **Middleware.** `use_layer :compression`, `use_layer :cors, origins: ["https://example.com"]`,
   `use_layer :timeout, secs: 5`, `use_layer :trace`, `use_layer :private_cache` (with its optional `except:` list) and
@@ -225,7 +248,7 @@ end
   `send_file`, which skip `default_headers`) gets none; `"unauthenticated"` (an action under Rails'
   `allow_unauthenticated_access`, which never resumes the session) leaves the `refresh_cookies` unwritten; the
   marker is removed before the response leaves.
-  `halt(204, "")` (also 205 and 304) sends no `Content-Type`, as Rails' `head :no_content` does. `version: :app_version` and
+  `head :no_content` (also 205 and 304, as a symbol or an integer) sends no `Content-Type`, as Rails' `head :no_content` does. `version: :app_version` and
   `revision: :git_revision` name declared settings written as `X-Version` and `X-Rev` (an empty revision writes
   none, and both still apply to a file response); `etag: true` is Rack::ETag (a weak ETag over a 200 HTML,
   Turbo Stream or JSON GET's body unless the route set one, 304 for a matching `If-None-Match`, and, when the route
@@ -279,11 +302,11 @@ end
   (see [Sessions](sessions.md)).
   A name may be declared once: a second `use_layer :compression` is refused.
 - **Helpers.** `helper :name, args: [:string], returns: :string do |text| ... end` declares a typed
-  function that route bodies and later helpers call by name; types are always written out and a helper
-  may only call helpers declared above it. Keyword parameters are `kw: { limit: [:i32, false] }` with a
+  function that route bodies and other helpers call by name, in any declaration order; types are always written out
+  and a helper that reaches itself (directly or through others) is refused, so recursion cannot happen. Keyword parameters are `kw: { limit: [:i32, false] }` with a
   literal default in the block. A helper that nothing calls is refused. See
   [The body language](body-language.md).
-- **Controllers.** `controller "Accounts::Bots" do ... end` groups routes with their own `before :def, only:/except:`
+- **Controllers.** `controller "Accounts::Bots" do ... end` groups routes with their own `before_action :def, only:/except:`
   filters and `def` methods, expanded inline where they are called (a `return` in one answers the request). Top-level
   defs are shared by every route. See [Controllers](controllers.md).
 - **Laws.** `law :name, forall: :Params, cases: 256 do |a, b| <bool> end` is a property over a params group's
@@ -318,6 +341,13 @@ end
   views from the server file's folder (the `set :views` folder beside the file being built), not beside the
   fragment; every other relative path still resolves beside the fragment that names it. A split written for
   the earlier fragment-relative rule must move its `views/` folder beside the server file (see [Views](views.md)).
+- **Autoload (a tree root).** A root at `config/application.rbst` needs no `use_dsl` for its own folders: the reader loads every
+  DSL file under `app/models` (concerns included) and `app/controllers` (concerns included), then `config/routes.rbst` and
+  `db/schema.rbst` when they exist, each folder by path, after the root's own declarations. A file is read as `use_dsl` reads it. The
+  order of those files does not change the crate; the order of the filters does, and it is written in one place (see
+  [Controllers](controllers.md), "application_controller"). A `use_dsl` of a file the tree autoloads is refused
+  (`app/models/room.rbst is autoloaded in a tree; drop this use_dsl`); a `use_dsl` of any other file still works. A legacy root
+  (`NAME.axum.rb`) autoloads nothing.
 - **Injected Rust and files.** `rust_crate "heck", "0.5"` adds a Cargo dependency; `rust_item <<~'RS'
   ... RS` injects Rust; `rust_fn :name, args: ..., returns: ...` declares its signature (a body calls it
   as `rust(:name, ...)`); `rust_file "rust/x.rs", as: :x` brings in a `.rs` file as a module;

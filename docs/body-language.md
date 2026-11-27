@@ -36,8 +36,11 @@ instead. `axum_dsl skill` writes the complete, generated reference; the outline:
 - **Statements before the last expression:** only `name = expr`, a guard clause, a conditional statement,
   `status(...)`, `content_type(...)`, `headers(...)`, `etag(...)`, a bare `execute`/`query` call (its value dropped)
   or `.each { ... }`. A conditional statement is an `if`/`unless` with no else whose body is only bare
-  `execute`/`query` calls, local assignments or nested conditional statements; it compiles to a Rust `if` block and
+  `execute`/`query` calls, calls of a def, local assignments or nested conditional statements; it compiles to a Rust `if` block and
   the route continues afterwards. A body that leaves with `return`/`raise` is still a guard clause.
+  A response helper (`head`, `render`, `redirect_to`, `json`, `text`, `html`, `send_file`) written as a
+  statement answers the request, so a statement after it is refused (Rails' DoubleRenderError): write
+  `return head ...` or make it the last statement.
   The last expression is the response.
 - **Required currents.** `current(:user)` has the nil-able type its `current` declares, except in a route that
   does not skip the filter named by `required: :authenticate`: there it reads as the non-nil type, so no
@@ -71,17 +74,17 @@ instead. `axum_dsl skill` writes the complete, generated reference; the outline:
   never silently used. `||` is for nil-able values only: on a required one it is refused, so a required
   list takes no `|| []` fallback. An optional nested object is read with `&.` (`address&.city`). After `.nil?` a local is
   non-nil where the test says so: the `else` of `if x.nil?` (or the body of `if !x.nil?` / `unless x.nil?`), the
-  other arm of `x.nil? ? a : b`, and the rest of the body after a guard such as `return halt(404) if x.nil?`
+  other arm of `x.nil? ? a : b`, and the rest of the body after a guard such as `return head :not_found if x.nil?`
   or `raise "msg" if x.nil?`. Only a plain local narrows, and only a bare `.nil?` test, with one exception:
   `x.nil?` as the **left** operand of `||`. In `x.nil? || rest`, `rest` sees x non-nil (`user.nil? || !Bcrypt.verify(p, user.password_digest)`),
-  and a guard `return halt(401) if x.nil? || rest` (or `raise ... if`) narrows x for the statements after it, like the
+  and a guard `return head :unauthorized if x.nil? || rest` (or `raise ... if`) narrows x for the statements after it, like the
   plain guard; `unless x.nil? || rest` proves nothing, and `!x.nil? || rest` and `&&` do not narrow. The compiled test is a
   `match` whose `Some` arm binds x, so there is no unwrap and nothing that can panic. Nothing more general than that shape narrows.
 
   ```ruby
   note = find_note(id: params[:id])
   if note.nil?
-    halt(404, "no such note")
+    render plain: "no such note", status: :not_found
   else
     json(note)
   end
@@ -93,15 +96,15 @@ instead. `axum_dsl skill` writes the complete, generated reference; the outline:
   `trim`, `strip` (the same as `trim`, with notice `N-STR-STRIP-RUST`), `to_lowercase`, `to_uppercase`,
   `len` (bytes), `lines`, `split(pat)`, `contains(pat)`, `starts_with?(pat)` and `replace(from, to)`;
   `to_s` leaves it for a plain string, which a body must do before returning it.
-- **Response helpers.** `text(s)`, `html(s)`, `json(value)`, `redirect(path)`, `halt(status, body)`, `head(status)` and
+- **Response helpers.** `text(s)`, `html(s)`, `json(value)`, `redirect_to(path)`, `render plain: body, status: :sym`, `head :sym` (`halt` is refused: write the Rails form) and
   `render(name, locals: {...})` are values, and the body's last expression is the response; a render
   answers with a view, a `.html` file the compiler reads and compiles into the Rust (see [Views](views.md)).
-  `redirect` answers 302 by default and takes `status:` (301, 302, 303, 307, 308); `text`, `html`, `json`
+  `redirect_to` answers 302 by default and takes `status:` (301, 302, 303, 307, 308); `text`, `html`, `json`
   and `render` take `status:` (an integer literal, such as `status: 401`) and `content_type:` (a string
   literal MIME type, such as `content_type: "text/vnd.turbo-stream.html"`), which travel on the value as
-  its status and Content-Type header, so a `return` can carry them. A `redirect` path is written in the
+  its status and Content-Type header, so a `return` can carry them. A `redirect_to` path is written in the
   source: a string literal, or a literal
-  interpolating only numbers, bools or a `url_encode(...)` call (`redirect("/rooms/#{room_id}")`). It becomes the `Location`
+  interpolating only numbers, bools or a `url_encode(...)` call (`redirect_to("/rooms/#{room_id}")`). It becomes the `Location`
   header, and a computed string could carry a byte the header rejects, so it is refused. Its literal text
   is visible ASCII (0x20-0x7E, or a tab), with no leading or trailing whitespace, because that text is the
   header value. A body may not use both `status(code)` and a helper's `status:`: the statement applies
@@ -126,15 +129,16 @@ instead. `axum_dsl skill` writes the complete, generated reference; the outline:
   response also carries `Content-Disposition: inline; filename="<last path segment>"; filename*=UTF-8''<segment>`
   (ASCII `filename=`, other non-ASCII characters as `?`, the full name percent-encoded) and `Content-Transfer-Encoding: binary`;
   without `disposition:` neither header is added.
-  `rails_signed_id(token, purpose: "user/avatar", secret: :secret_key)` is a value, not a response: it is the
-  integer id inside a Rails 8 `signed_id` token, or nil when the token is malformed, unsigned with that key,
+  `find_signed(token, purpose: "user/avatar", secret: :secret_key)` (Rails' `find_signed`, named for what it finds: the id)
+  is a value, not a response: it is the integer id inside a Rails 8 `signed_id` token, or nil when the token is malformed, unsigned with that key,
   for another purpose, carries an expiry without `check_expiry: true`, or its payload is not an integer. `secret:` names a required string
   setting (usually SECRET_KEY_BASE); `purpose:` is the full `"<model>/<purpose>"` string Rails composes.
   `rails_signed_id_for(id, purpose: "user/avatar", secret: :secret_key)` is the other direction: the token
   Rails' `user.signed_id(purpose: :avatar)` writes for an integer id (the same envelope, url-safe unpadded
-  base64 and HMAC-SHA256 hex), so both `rails_signed_id` and Rails verify it. `expires_in: 14400` (a positive integer
+  base64 and HMAC-SHA256 hex), so both `find_signed` and Rails verify it. `expires_in: 14400` (a positive integer
   literal of seconds, Rails' `expires_in: 4.hours`) adds the `exp` the clock gives at signing, written as
-  `iso8601(3)` between `data` and `pur`. By default `rails_signed_id` refuses an expiring token (it does not check
+  `iso8601(3)` between `data` and `pur`. `find_signed!` is the same id, never nil: a token that does not verify raises ActiveSupport::MessageVerifier::InvalidSignature
+  (`rescue_from` it in the controller, or `begin ... rescue` around it). By default `find_signed` refuses an expiring token (it does not check
   the expiry); `check_expiry: true` is Rails' `signed_id_verifier.verified(token, purpose:)` / `User.find_signed`:
   a token with no `exp` is accepted, one whose `exp` is still in the future returns the id, and one whose `exp` is
   now or in the past is nil. A view writes the same token with
@@ -180,11 +184,11 @@ instead. `axum_dsl skill` writes the complete, generated reference; the outline:
   itself be a `json_object(...)`, which nests as an object.
   `broadcast name, "key" => value, ...` is `ActionCable.server.broadcast`: it sends a JSON object (keys in the order written) to every
   Action Cable subscription listening on the broadcasting name, `broadcast_to "key" => value` does so for the stream a channel's
-  `stream_for` made, and `broadcast_turbo(*stream_parts, action: :append, target: "id", html: render_string(:view, locals: {...}),
+  `stream_for` made, and `broadcast_turbo(*stream_parts, action: :append, target: "id", html: render_to_string(:view, locals: {...}),
   maintain_scroll: true)` sends a `<turbo-stream>` tag (turbo-rails' `broadcast_<action>_to`; `:remove` takes no `html:`). They are
   statements for a route, a `before` filter or a channel callback, never wait for a socket, and need a `cable` declaration (see
   [Action Cable](cable.md)). `close_remote_connections(user.id, reconnect: true)` (Rails' `User#close_remote_connections`) makes every open
-  connection of that user id send `{"type":"disconnect","reason":"remote","reconnect":true}` and close; it is a statement of the same kind. `render_string(:view, locals: {...})` renders a view to a String, with no layout, instead of answering with it.
+  connection of that user id send `{"type":"disconnect","reason":"remote","reconnect":true}` and close; it is a statement of the same kind. `render_to_string(:view, locals: {...})` renders a view to a String, with no layout, instead of answering with it.
   `opengraph_unfurl(url)` is Campfire's `Opengraph::Metadata.from_url(url)` as UnfurlLinksController#create answers
   it: the metadata's JSON when it validates, nil (Rails' `head :no_content`) when it does not. It fetches only http(s)
   URLs that resolve to a public address (pinned, no proxy), follows at most 10 redirects, reads at most 5 MB of a 200
@@ -209,8 +213,18 @@ instead. `axum_dsl skill` writes the complete, generated reference; the outline:
   `javascript:` URL in an `href` survives `h`, and nothing is sanitised (see [Coverage](coverage.md)).
 - **Errors.** `raise "msg"` and integer overflow end the request with an error: the `error` filter
   answers it, or the generated service answers a plain 500. `return value` ends it with that string, even
-  from inside a list block. There is no `begin`/`rescue`: failures are values, so a retry is written as
-  data (`a = attempt(x); b = if a == "" then attempt(y) else "" end`) rather than control flow.
+  from inside a list block. The failure is a typed `AppError` in the generated Rust (`raise` is `Runtime`; a
+  database error is `RecordNotUnique` for a UNIQUE or PRIMARY KEY violation and `Other` for the rest); its
+  text is what the response and the log carry, so nothing changes for a service yet. The compiler also records which kinds each body can
+  raise and through which call (a statement call, a `raise`, a map `fetch`, a helper, a `transaction`); a statement's hover shows
+  them, and the quiet notice `N-RESCUE` lists them per route ([notifications](notifications.md)). `begin ... rescue Kind[, Kind] [=> e] ... end` (a statement or a value, and under a `def`) answers a kind the
+  region can raise: the kinds are Rails' (`ActiveRecord::RecordNotUnique`, `ActiveRecord::RecordNotFound`,
+  `ActiveSupport::MessageVerifier::InvalidSignature`, `KeyError`, `RuntimeError`; `StandardError` or a bare `rescue` is all of
+  those, not a database or arithmetic failure, which stay 500s), `e` has `e.message` and `e.class.name` only, a bare `raise`
+  re-raises inside a clause and `raise Kind[, "msg"]` raises a framework kind. A kind no clause takes goes on. `else`,
+  `ensure`, `retry` and `rescue Exception` are refused, and so is a clause for a kind nothing in the region can raise or one an
+  earlier clause covers. A controller answers a kind for all its actions with `rescue_from` ([Controllers](controllers.md)).
+  A retry is still written as data (`a = attempt(x); b = if a == "" then attempt(y) else "" end`).
 - **Settings, files and bindings.** `setting(:name)` reads a value the service declared with a top-level
   `setting :name, env: "..."`, resolved once when the server starts; a route or filter body may read it, a
   helper or a binding body may not (see [Coverage](coverage.md)). `file_text(:name)`
@@ -254,7 +268,7 @@ Types are `:string :i32 :i64 :f64 :bool :string_list :i64_list :f64_list`, and a
 argument or a result nil-able (`:string?`, `:i64_list?`, ...). A helper may also take keyword parameters,
 declared with `kw: { limit: [:i32, false] }` and a literal default in the block
 (`do |text, limit: 0| ... end`), called by name in any order (`h(text, limit: 3)`) or omitted for the
-default. A helper can only call helpers declared above it, so recursion cannot happen. A helper whose body cannot fail compiles to a plain
+default. A helper may call helpers declared above or below it, but a helper that reaches itself is refused, so recursion cannot happen. A helper whose body cannot fail compiles to a plain
 function; one that can (a `raise`, checked arithmetic, `to_i`, or a helper that can fail) returns a
 `Result`, and its call site propagates the failure to the request's error. A helper that nothing calls is an error. Sorbet cannot know names declared in the
 DSL, so `axum_dsl rbi FILE...` writes their signatures to `sorbet/rbi/axum_dsl/dsl_helpers.rbi`

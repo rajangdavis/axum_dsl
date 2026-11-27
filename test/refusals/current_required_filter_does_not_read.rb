@@ -6,7 +6,7 @@ current :who, returns: :string?, required: :authenticate do
   request_ip
 end
 
-before :authenticate do
+before_action :authenticate do
   "continue"
 end
 

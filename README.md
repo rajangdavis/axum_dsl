@@ -34,7 +34,7 @@ editor.
 ## Quick start
 
 ```ruby
-# examples/add.axum.rb
+# examples/add/config/application.rbst
 # typed: true
 server "calculator", version: "0.1.0"
 set :port, 8080
@@ -58,15 +58,15 @@ end
 ```
 
 ```sh
-ruby exe/axum_dsl check examples/add.axum.rb      # validate only; writes nothing
-ruby exe/axum_dsl build examples/add.axum.rb      # write build/add and run cargo build
-ruby exe/axum_dsl run examples/add.axum.rb        # build, then serve HTTP
-ruby exe/axum_dsl dev examples/add.axum.rb        # build, serve, and rebuild and restart when an input changes
+ruby exe/axum_dsl check examples/add/config/application.rbst      # validate only; writes nothing
+ruby exe/axum_dsl build examples/add/config/application.rbst      # write build/add and run cargo build
+ruby exe/axum_dsl run examples/add/config/application.rbst        # build, then serve HTTP
+ruby exe/axum_dsl dev examples/add/config/application.rbst        # build, serve, and rebuild and restart when an input changes
 ruby exe/axum_dsl init my_service                 # scaffold my_service.axum.rb and bindings/
 ```
 
 The `/add` and `/users/:id` routes compile to this Rust. It is an excerpt of `test/golden/add.main.rs`, the
-crate's `main.rs` as `examples/add.axum.rb` builds it, which `make golden` checks against the compiler. The
+crate's `main.rs` as `examples/add/config/application.rbst` builds it, which `make golden` checks against the compiler. The
 example's third route (`/slow`, a `cmd_fn` subprocess) and its helper are left out:
 
 ```rust
@@ -107,7 +107,7 @@ fn error_response(message: &str) -> ::axum::response::Response {
 async fn route_1(axum::extract::Query(__query): axum::extract::Query<CalcParams>) -> ::axum::response::Response {
     let CalcParams { a, b } = __query;
     let response = match (|| -> Result<::axum::response::Response, String> {
-        Ok(::axum::response::IntoResponse::into_response(ck_add_i32(a, b, "examples/add.axum.rb:11:9 in route `get /add`")?.to_string().to_string()))
+        Ok(::axum::response::IntoResponse::into_response(ck_add_i32(a, b, "examples/add/config/application.rbst:11:9 in route `get /add`")?.to_string().to_string()))
     })() {
         Ok(response) => response,
         Err(message) => error_response(&message),
@@ -189,17 +189,20 @@ writes an agent skill folder (`axum-dsl/`) into the current directory, for any a
 
 ## Documentation
 
-- [The command line](docs/cli.md) — the `axum_dsl` subcommands and their flags.
+- [The command line](docs/cli.md) — the `axum_dsl` subcommands and their flags, including `graph` (how types derive) and `console`.
 - [The DSL](docs/dsl.md) — declaring a service, its params groups, routes and filters.
 - [The body language](docs/body-language.md) — what a route body may contain, and helpers.
-- [Controllers](docs/controllers.md) — `controller` blocks: routes with their own `before` filters and `def` methods.
+- [Controllers](docs/controllers.md) — `controller` blocks: routes with their own `before` filters and `def` methods, and `resources`.
 - [Laws](docs/laws.md) — properties over params groups, compiled to proptest tests that `axum_dsl test` runs.
-- [Views](docs/views.md) — `render`, layouts, partials, `{% for %}` loops and fingerprinted asset paths: `.html` pages compiled into the crate.
-- [Database](docs/database.md) — SQLite state, SQL first: `database`, `record`, `query`/`execute` and migrations.
+- [Views](docs/views.md) — `render`, layouts, partials, `{% for %}` loops, `@x` view inputs and fingerprinted asset paths: `.html` pages compiled into the crate.
+- [Database](docs/database.md) — SQLite state: `database`, `record`, `query`/`execute` as SQL or as relations, `model`, `expr`, `concern`, `has_one_attached` and migrations.
 - [Sessions](docs/sessions.md) — signed cookies, `current`, `Bcrypt`, `random_token`, `use_layer :fetch_metadata`, `use_layer :csrf` and `set :rust, :none`, all compiler-owned.
 - [Bindings](docs/bindings.md) — typed Rust-backed functions, injected Rust and subprocesses.
 - [OpenAPI](docs/openapi.md) — `openapi "/openapi.json"`: a document of the routes, written by the compiler.
-- [Editor support](docs/editor-support.md) — the `axum_dsl lsp` language server and `check --format json`.
+- [Cable](docs/cable.md) — Action Cable endpoints: `cable`, `channel`, broadcasts, written by the compiler.
+- [Console](docs/console.md) — `axum_dsl console`: a typed, read-only console over the declared queries.
+- [Editor support](docs/editor-support.md) — the `axum_dsl lsp` language server (diagnostics, hover, definition, references), `check --format json` and how to install the gem the editor runs.
+- [Capabilities](docs/capabilities.md) — a design note for the layer above `before`, `current` and the view locals; not implemented.
 - [Coverage](docs/coverage.md) — how much of what was ported works, and what does not.
 - [Notifications](docs/notifications.md) — the compiler warning and notice codes.
 - [Examples](docs/examples.md) — the example services.

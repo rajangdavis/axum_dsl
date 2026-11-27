@@ -6,7 +6,7 @@ _See also: [The command line](cli.md), [Database](database.md)._
 read-only and takes named queries only (slice 1): no raw SQL, no writes.
 
 ```
-$ axum_dsl console examples/notes.axum.rb --db notes.sqlite3
+$ axum_dsl console examples/notes/config/application.rbst --db notes.sqlite3
 axum_dsl console: read-only; lines are typed by the axum_dsl compiler and decoded at run time, not checked by rustc
 3 queries (.queries lists them, .help the commands)
 console> recent_notes(limit: 2)
@@ -63,4 +63,4 @@ when you add it), `reload!`, and running against a live reloaded app.
 `lib/axum_dsl/console_rust.rb` the Rust the binary carries; neither reaches into the rest of the compiler beyond the IR,
 `Suggest`, `CargoBuild` and `TypeGraph`, so both can move into a framework extraction. `test/test_console.rb` tests
 the line checker and the REPL against a stand-in binary, the emitted Rust, and (with cargo and `sqlite3`) the real
-binary on `examples/notes.axum.rb`.
+binary on `examples/notes/config/application.rbst`.

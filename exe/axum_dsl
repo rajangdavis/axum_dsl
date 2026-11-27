@@ -114,7 +114,7 @@ when "check"
   check = true
 when "build"
   abort parser.to_s if dump || check || json
-  out ||= File.join("build", File.basename(file, ".rb"))
+  out ||= File.join("build", File.basename(file, ".*"))
 when "rbi"
   abort parser.to_s if dump || check || release || emit_only || json
 when "skill"
@@ -124,7 +124,7 @@ when "init"
   out ||= "."
 when "run", "dev", "test", "schema-check", "console"
   abort parser.to_s if dump || check || emit_only || json || (%w[test schema-check console].include?(cmd) && release)
-  out ||= File.join("build", File.basename(file, ".rb"))
+  out ||= File.join("build", File.basename(file, ".*"))
 else
   abort parser.to_s if ([out, dump, check].count { |m| m } != 1 && !print_inputs) || release || emit_only || json
 end

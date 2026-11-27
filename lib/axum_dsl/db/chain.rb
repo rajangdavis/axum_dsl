@@ -21,14 +21,17 @@ module AxumDsl
     # { "shape" => "scalar", "type" =>, "nilable" => }), nil for an execute. `args` maps each declared argument to
     # its type name.
     class Chain
-      STEPS = %w[where where_not where_exists where_not_exists or joins left_joins select order limit last offset distinct].freeze
-      CONDITIONS = %w[where where_not where_exists where_not_exists].freeze
-      READS = %w[count exists pick].freeze
-      WRITES = %w[touch delete update update_all destroy].freeze
-      TERMINALS = (READS + WRITES + %w[insert insert_from]).freeze
+      STEPS = %w[where where_exists where_not_exists or joins left_joins select order limit last offset distinct].freeze
+      CONDITIONS = %w[where where_exists where_not_exists].freeze
+      READS = %w[count exists? pick].freeze
+      WRITES = %w[touch_all delete_all update update_all destroy becomes!].freeze
+      TERMINALS = (READS + WRITES + %w[insert insert! insert_from]).freeze
+      # The names an end of the chain had before they took Rails' own, so the old one is refused with the new one.
+      RENAMED = { "exists" => "exists?", "delete" => "delete_all", "touch" => "touch_all", "where_not" => "where.not" }.freeze
       COMPARISONS = { "gt" => ">", "gte" => ">=", "lt" => "<", "lte" => "<=", "like" => "LIKE" }.freeze
 
-      def initialize(model:, models:, schema:, args:, label:, kind:, bad:, used: {})
+      def initialize(model:, models:, schema:, args:, label:, kind:, bad:, used: {}, locals: {})
+        @locals = locals # a class predicate's parameters, read as locals: name => Rel::Arg
         @model = model
         @models = models
         @schema = schema
@@ -37,6 +40,12 @@ module AxumDsl
         @kind = kind
         @bad = bad
         @used = used
+        @where_nots = {}.compare_by_identity # the `not` calls of a `where.not(...)`, read as one step
+        @arg_uses = Hash.new(0) # how many times each `arg(:name)` is read
+        @enum_args = {} # arg name => { "column", "model", "values" } of the enum column it is compared with or written to
+        @current_defaults = {} # arg => current name: `belongs_to default: -> { current(:name) }` leaves the arg out of a call (body.rb query_call)
+        @hashed_args = [] # the args a `has_secure_password` model hashes before they are bound (see secure_password_value)
+        @validate_password = false
       end
 
       def call(body, returns)
@@ -46,7 +55,7 @@ module AxumDsl
         @rel = Rel.from(@root)
         @joined = {}
         @selected = false
-        @env = {}
+        @env = @locals.dup
         @stack = []
         steps = chain(single(body))
         term = nil
@@ -58,7 +67,12 @@ module AxumDsl
             apply(step)
           end
         end
+        only_own_type
         out = finish(term, steps)
+        @hashed_args.each { |name| bad(body, "#{@label}: `arg(:#{name})` is hashed into the digest column, so it can not be used anywhere else in the chain") if @arg_uses[name] > 1 }
+        out = out.merge(hashed_args: @hashed_args, validate_password: @validate_password) unless @hashed_args.empty?
+        out = out.merge(enum_args: @enum_args) unless @enum_args.empty?
+        out = out.merge(current_defaults: @current_defaults) unless @current_defaults.empty?
         unused = @args.keys - @used.keys
         bad(body, "#{@label}: `args:` declares `#{unused.first}` but the chain never uses `arg(:#{unused.first})`") unless unused.empty?
         out
@@ -85,6 +99,7 @@ module AxumDsl
           bad(step, "the relation given to `insert_from` takes no `select`: the values are its `column: value` pairs") if pairs && step.name.to_s == "select"
           apply(step)
         end
+        only_own_type
         return [@rel, pairs.to_h { |column, node| [column, source_value(node)] }] if pairs
 
         unless steps.last.name.to_s == "select"
@@ -99,7 +114,30 @@ module AxumDsl
 
       def bad(node, message, word: nil, from: nil) = @bad.call(node, message, word: word, from: from)
 
+      # A child of `inherits_from:` shares its parent's table, so what it reads, updates and deletes is the rows of its own type. Added
+      # after every step, so an `or` does not widen it.
+      def only_own_type
+        return unless @models.parent(@model)
+
+        @rel = @rel.where(Rel::Eq.new(Rel::Col.new(nil, "type"), Rel::Lit.new(@model.to_s)))
+      end
+
+      # `becomes!(Rooms::Closed)`: sets the type column to the target's name. The target is the parent or a child of the same parent.
+      def becomes_values(term)
+        list, kw = call_args(term)
+        bad(term, "`becomes!` takes one model: `becomes!(Rooms::Closed)`") unless list.size == 1 && kw.empty? && model_root?(list[0])
+        target = list[0].slice
+        family = @models.parent(@model) || @model.to_s
+        unless target == family || @models.parent(target) == family
+          bad(list[0], "`becomes!` takes a model of the same table as #{@model}: #{family} or one of its `inherits_from: :#{family}` models, not #{target}")
+        end
+        { "type" => Rel::Lit.new(target) }
+      end
+
       def nodename(node) = node.class.name.split("::").last
+
+      # What a step is called in a message: `where.not` for the `not` of a `where.not(...)`.
+      def label(step) = @where_nots.key?(step) ? "where.not" : step.name
 
       def tables = @schema.tables
 
@@ -130,7 +168,13 @@ module AxumDsl
           end
           bad(cur.block, "`#{cur.name}` takes no block in a relation chain") if cur.block
           list.unshift(cur)
-          cur = cur.receiver
+          where = cur.receiver
+          if cur.name == :not && where.is_a?(Prism::CallNode) && where.name == :where && where.arguments.nil? && where.block.nil?
+            @where_nots[cur] = true # `where.not(...)`: Rails' spelling of a negated condition
+            cur = where.receiver
+          else
+            cur = where
+          end
         end
         list
       end
@@ -165,9 +209,9 @@ module AxumDsl
         name = step.name.to_s
         case name
         when "where" then add_where(step, false)
-        when "where_not" then add_where(step, true)
-        when "where_exists" then add_exists(step, false)
-        when "where_not_exists" then add_exists(step, true)
+        when "not" then @where_nots.include?(step) ? add_where(step, true) : unknown_step(step)
+        when "where_exists" then deprecated_exists(step, false)
+        when "where_not_exists" then deprecated_exists(step, true)
         when "or" then add_or(step)
         when "joins" then add_joins(step)
         when "left_joins" then add_joins(step, left: true)
@@ -191,8 +235,12 @@ module AxumDsl
         if name == "first" || name == "all"
           bad(step, "`#{name}` is implied by `returns:` (`:Record?` is the first row, `list(:Record)` every row); leave it out")
         end
-        ends = (@kind == "query" ? READS : WRITES) + %w[insert insert_from]
-        allowed = STEPS + scopes
+        ends = (@kind == "query" ? READS : WRITES) + %w[insert! insert insert_from]
+        if (renamed = RENAMED[name])
+          ending = name == "where_not" ? "" : " (it ends the chain: `#{renamed}`)"
+          bad(step, "`#{name}` is `#{renamed}` here, as in Rails#{ending}")
+        end
+        allowed = STEPS + ["where.not"] + scopes
         bad(step, "`#{name}` is not a relation operation here (operations: #{allowed.join(', ')}; ends the chain: #{ends.join(', ')})",
             word: name, from: allowed + ends)
       end
@@ -223,7 +271,7 @@ module AxumDsl
 
       def add_where(step, negate)
         list, kw = call_args(step)
-        bad(step, "`#{step.name}` needs conditions: `#{step.name}(column: value)` or a comparison such as `gt(:column, value)`") if list.empty? && kw.empty?
+        bad(step, "`#{label(step)}` needs conditions: `#{label(step)}(column: value)` or a comparison such as `gt(:column, value)`") if list.empty? && kw.empty?
         list.each do |n|
           if n.is_a?(Prism::CallNode) && n.receiver.nil? && n.name == :expr
             @rel = @rel.where(condition(n, negate))
@@ -234,15 +282,15 @@ module AxumDsl
             next
           end
           cmp = comparison(n) or
-            bad(n, "`#{step.name}` takes `column: value` pairs or a comparison (#{COMPARISONS.keys.join(', ')}), got #{nodename(n)}")
-          bad(n, "`where_not` takes `column: value` pairs; negate a comparison with the opposite one") if negate
+            bad(n, "`#{label(step)}` takes `column: value` pairs or a comparison (#{COMPARISONS.keys.join(', ')}), got #{nodename(n)}")
+          bad(n, "`where.not` takes `column: value` pairs; negate a comparison with the opposite one") if negate
           @rel = @rel.where(cmp)
         end
         kw.each { |el| add_pair(el, negate) }
       end
 
       # `where(expr(:visible, include_banned: arg(:b)))`: a declared :bool expression as the condition, parenthesised;
-      # `where_not` negates it.
+      # `where.not` negates it.
       def condition(node, negate)
         found = expr_value(node)
         unless found.type == :bool
@@ -261,12 +309,14 @@ module AxumDsl
             add_equality(Rel::Col.new(table, check_column(inner.key, table, column)), inner.value, negate)
           end
         else
-          add_equality(Rel::Col.new(nil, check_column(el.key, @root, key)), el.value, negate)
+          column = check_column(el.key, @root, key)
+          add_equality(Rel::Col.new(nil, column), el.value, negate, enum_value(column, el.value))
+          note_enum_arg(column, el.value)
         end
       end
 
-      def add_equality(col, node, negate)
-        eq = Rel::Eq.new(col, eq_value(node))
+      def add_equality(col, node, negate, lit = nil)
+        eq = Rel::Eq.new(col, lit || eq_value(node))
         @rel = @rel.where(negate ? Rel::Not.new(eq) : eq)
       end
 
@@ -277,6 +327,14 @@ module AxumDsl
         bad(node, "`#{node.name}` takes a column (or `expr(:name)`) and a value: `#{node.name}(:column, value)`") unless list.size == 2 && kw.empty?
         right = node.name != :like && model_chain?(list[1]) ? read_subrelation(list[1]) : value(list[1])
         Rel::Cmp.new(order_value(list[0]), COMPARISONS.fetch(node.name.to_s), right)
+      end
+
+      # Rails has no `where_exists`: its spelling is a subquery in `where` (`where.not` for the negation).
+      def deprecated_exists(step, negate)
+        rails = negate ? "where.not(id: Sub.select(:fk))" : "where(id: Sub.select(:fk))"
+        null = negate ? " (NOT IN matches no row if any fk is NULL, unlike NOT EXISTS)" : ""
+        Notify.add(nil, step, "N-DEPRECATED-FEATURE", "`#{step.name}` is not Rails; use Rails' `#{rails}`#{null}")
+        add_exists(step, negate)
       end
 
       # `where_exists(:assoc, column: value, ...)`: EXISTS over the association's table, correlated by the keys `joins`
@@ -308,7 +366,7 @@ module AxumDsl
         chain(list[0]).each do |s|
           name = s.name.to_s
           if (STEPS + TERMINALS).include?(name) && !CONDITIONS.include?(name)
-            bad(s, "`or` takes a chain of `where`, `where_not`, `where_exists`, `where_not_exists` and scopes that only add conditions; `#{name}` can not be in it")
+            bad(s, "`or` takes a chain of `where`, `where.not`, `where_exists`, `where_not_exists` and scopes that only add conditions; `#{name}` can not be in it")
           end
           apply(s)
           unless @rel.joins.empty? && @rel.selection.nil? && @rel.orders.empty? && @rel.limit.nil?
@@ -528,6 +586,32 @@ module AxumDsl
         end
       end
 
+      # The integer of an enum symbol compared with or written to a column of the relation's model (`where(role: :bot)`, `role: [:a, :b]`,
+      # `insert!(role: :bot)`): a Rel::Lit, or a list of them; nil when the column is no enum or the value holds no symbol.
+      def enum_value(column, node)
+        values = @models.enum(@model, column) or return nil
+        nodes = node.is_a?(Prism::ArrayNode) ? node.elements : [node]
+        return nil unless nodes.any?(Prism::SymbolNode)
+
+        lits = nodes.map do |n|
+          next literal(n) || bad(n, "a list holds string, integer, true or false literals, got #{nodename(n)}") unless n.is_a?(Prism::SymbolNode)
+
+          name = n.unescaped
+          values.key?(name) or bad(n, "`:#{name}` is not a value of enum `#{column}` of model \"#{@model}\" (values: #{values.keys.join(", ")})", word: name, from: values.keys)
+          Rel::Lit.new(values.fetch(name))
+        end
+        node.is_a?(Prism::ArrayNode) ? lits : lits.first
+      end
+
+      # `where(role: arg(:role))` / `update(role: arg(:role))`: the call site of this statement may pass an enum symbol for `role:`
+      # (body.rb query_call lowers it with these values), so the statement entry records which enum the argument feeds.
+      def note_enum_arg(column, node)
+        return unless node.is_a?(Prism::CallNode) && node.receiver.nil? && node.name == :arg
+        return unless (values = @models.enum(@model, column)) && (first = node.arguments&.arguments&.first).is_a?(Prism::SymbolNode)
+
+        @enum_args[first.unescaped] ||= { "column" => column.to_s, "model" => @model.to_s, "values" => values }
+      end
+
       # A call chain whose root receiver is a constant: another model's relation.
       def model_chain?(node)
         return false unless node.is_a?(Prism::CallNode) && node.receiver
@@ -571,6 +655,10 @@ module AxumDsl
 
       def local(node)
         name = node.name.to_s
+        if @locals.key?(name)
+          @used[name] = true
+          @arg_uses[name] += 1
+        end
         return @env[name] if @env.key?(name)
 
         bad(node, "`#{name}` is a local variable; a relation has none#{@env.empty? ? '' : " (this scope's parameters: #{@env.keys.join(', ')})"}")
@@ -610,6 +698,7 @@ module AxumDsl
           bad(list[0], "#{@label}: `arg(:#{name})` is not in `args:` (#{declared})", word: name, from: @args.keys)
         end
         @used[name] = true
+        @arg_uses[name] += 1
         Rel::Arg.new(name)
       end
 
@@ -703,8 +792,8 @@ module AxumDsl
 
       def finish(term, steps)
         name = term&.name&.to_s
-        if name == "insert"
-          bad(term, "`insert` is the whole chain: `insert(column: value, ...)`, with nothing before it") unless steps.size == 1
+        if %w[insert insert!].include?(name)
+          bad(term, "`#{name}` is the whole chain: `#{name}(column: value, ...)`, with nothing before it") unless steps.size == 1
           return insert(term)
         end
         if name == "insert_from"
@@ -720,7 +809,7 @@ module AxumDsl
         end
         if term.nil?
           if shape == "scalar"
-            bad(@body, "#{@label} returns one value, so the chain ends in `count`, `exists` or `pick(:column)`")
+            bad(@body, "#{@label} returns one value, so the chain ends in `count`, `exists?` or `pick(:column)`")
           end
           return render { shape == "list" ? Rel.all(@rel, tables) : Rel.first(@rel, tables) }
         end
@@ -729,8 +818,10 @@ module AxumDsl
               when "count"
                 no_args(term)
                 render { Rel.count(@rel, tables) }
-              when "exists"
-                no_args(term)
+              when "exists?"
+                list, kw = call_args(term)
+                bad(term, "`exists?` takes no arguments, or `column: value` pairs as `where` does") unless list.empty?
+                add_where(term, false) unless kw.empty?
                 render { Rel.exists(@rel, tables) }
               else
                 list, kw = call_args(term)
@@ -743,19 +834,21 @@ module AxumDsl
       end
 
       def finish_execute(term, name)
-        bad(@body, "#{@label} ends in a write: `touch`, `delete`, `destroy`, `update(...)`, `update_all(...)` or `insert(...)`") unless term
+        bad(@body, "#{@label} ends in a write: `touch_all`, `delete_all`, `destroy`, `update(...)`, `update_all(...)` or `insert!(...)`") unless term
         bad(term, "`#{name}` reads, so it belongs in a `query`") if READS.include?(name)
         bad(term, "`last`, `offset` and `distinct` read rows, so they belong in a `query`, not before `#{name}`") if @rel.tail || @rel.offset || @rel.distinct
         case name
-        when "touch"
+        when "touch_all"
           no_args(term)
           render { Rel.touch(@rel, tables) }
-        when "delete"
+        when "delete_all"
           no_args(term)
           render { Rel.delete(@rel, tables) }
         when "destroy"
           no_args(term)
           finish_destroy(term)
+        when "becomes!"
+          render { Rel.update(@rel, becomes_values(term), tables, stamp: true) }
         else
           values, = values_of(term, false)
           render { Rel.update(@rel, values, tables, stamp: name == "update") }
@@ -779,14 +872,46 @@ module AxumDsl
 
       def insert(term)
         values, returning, on_duplicate = values_of(term, true)
+        # Rails' `insert` skips a duplicate (INSERT OR IGNORE) and `insert!` raises on one, so `on_duplicate:` is spelled by neither.
+        bad(term, "`insert` already skips duplicates; drop `on_duplicate: :skip`") if term.name == :insert && on_duplicate
+        bad(term, "`insert!` raises on a duplicate, so it takes no `on_duplicate:`; `insert` skips one") if term.name == :insert! && on_duplicate
+        on_duplicate = :skip if term.name == :insert
+        fill_before_create(values)
+        note_current_defaults(values)
         if @kind == "execute"
           bad(term, "`returning:` belongs to a `query` that returns a scalar, not an `execute`") if returning
         else
           bad(term, "an insert in a query needs `returning: :column` and a scalar `returns:`; to insert alone write an `execute`") unless returning && @returns["shape"] == "scalar"
         end
+        values["type"] = Rel::Lit.new(@model.to_s) if @models.parent(@model)
         res = render { Rel.insert(@root, values, tables, returning: returning, on_duplicate: on_duplicate) }
         check_scalar(term, res[:returns]) if @kind == "query"
         res
+      end
+
+      # The `before_create { self.column ||= value }` / `self.column = value` of the model (and of its parent): the VALUES of the insert get the
+      # column when the call does not list it (`||=`), or always (`=`). Time.now is the stamp SQL (Rel::NOW), Random.uuid a v4 UUID (Rel::UUID).
+      def fill_before_create(values)
+        @models.before_create(@model).each do |c|
+          column = c["column"]
+          check_column(c["node"], @root, column)
+          shown = { now: "Time.now", uuid: "Random.uuid" }.fetch(c["value"]) { c["value"].slice }
+          v = { now: Rel::NOW, uuid: Rel::UUID }.fetch(c["value"]) { value(c["value"]) }
+          want = @schema.columns(@root).find { |x| x[:name] == column }[:type].to_sym
+          got = v.is_a?(Rel::Lit) ? { String => :string, Integer => :i64, TrueClass => :bool, FalseClass => :bool }[v.value.class] : v.type.to_sym
+          unless got == want || (got == :i64 && %i[i32 f64].include?(want))
+            bad(c["node"], "`before_create`: `#{column}` is :#{want}, but `#{shown}` is a :#{got}")
+          end
+          values[column] = v unless c["op"] == "||=" && values.key?(column)
+        end
+      end
+
+      # `creator_id: arg(:creator_id)` of an insert whose model says `belongs_to :creator, default: -> { current(:user) }`: a call may leave the arg out.
+      def note_current_defaults(values)
+        @models.current_defaults(@model).each do |column, current|
+          v = values[column]
+          @current_defaults[v.name] = current if v.is_a?(Rel::Arg)
+        end
       end
 
       # `insert_from(User.where(status: 0), room_id: arg(:room_id), user_id: :id, on_duplicate: :skip)`: INSERT ... SELECT
@@ -812,6 +937,7 @@ module AxumDsl
         end
         bad(term, "`insert_from` needs at least one column: value") if pairs.empty?
         source, values = read_subrelation(list[0], pairs: pairs)
+        values["type"] = Rel::Lit.new(@model.to_s) if @models.parent(@model)
         render { Rel.insert_from(@root, source, values, tables, on_duplicate: on_duplicate) }
       end
 
@@ -851,15 +977,42 @@ module AxumDsl
             on_duplicate = on_duplicate_value(el.value)
             next
           end
+          if (digest = secure_password_value(term, el, key))
+            bad(el.key, "`#{key}` is given twice") if values.key?(digest[0])
+            values[digest[0]] = digest[1]
+            next
+          end
           column = check_column(el.key, @root, key)
+          bad(el.key, "`type` is set by the model itself; `insert!` of #{@model} writes it, and `becomes!(Model)` changes it") if column == "type" && @models.parent(@model)
           bad(el.key, "`#{column}` is given twice") if values.key?(column)
-          v = value(el.value)
+          v = (el.value.is_a?(Prism::SymbolNode) && enum_value(column, el.value)) || value(el.value)
+          note_enum_arg(column, el.value)
           bad(el.value, "setting a column to nil is not supported by relations yet") if v.is_a?(Rel::Lit) && v.value.nil? && allow_returning
           values[column] = v
         end
         bad(term, "`#{term.name}` needs at least one column: value") if values.empty?
+        sp = @models.secure_password(@model)
+        if sp && term.name == :insert! && sp["validations"] && @hashed_args.empty?
+          bad(term, "model #{@model} has_secure_password, which validates that `#{sp['attribute']}` is present: `insert!` takes `#{sp['attribute']}: arg(:name)` " \
+                    "(a string arg; Rails' RecordInvalid when it is blank). `has_secure_password validations: false` is Rails' own way to let a row without one be made")
+        end
         [values, returning, on_duplicate]
       end
+
+      # `password: arg(:x)` of `insert!` / `update` on a model with `has_secure_password`: [the digest column, the arg], and the arg is
+      # remembered as one the statement hashes (bcrypt, cost 12) before it is bound. nil when the pair is an ordinary column.
+      def secure_password_value(term, el, key)
+        sp = @models.secure_password(@model)
+        return unless sp && key == sp["attribute"] && %i[insert! update].include?(term.name)
+
+        v = el.value.is_a?(Prism::CallNode) && el.value.receiver.nil? && el.value.name == :arg ? value(el.value) : nil
+        bad(el.value, "`#{key}:` of a model with has_secure_password takes `arg(:name)`, a string arg that is hashed into `#{key}_digest`") unless v.is_a?(Rel::Arg)
+        bad(el.value, "#{@label}: `arg(:#{v.name})` is :#{@args[v.name]}; the password is a :string") unless @args[v.name] == "string"
+        @hashed_args << v.name
+        @validate_password = sp["attribute"] if sp["validations"]
+        ["#{key}_digest", v]
+      end
+
 
       def check_scalar(term, got)
         want = [@returns["type"], @returns["nilable"] ? true : false]

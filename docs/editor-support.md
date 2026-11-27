@@ -2,8 +2,9 @@
 
 _See also: [README](../README.md)._
 
-Name DSL files `*.axum.rb` and attach them to language Ruby for highlighting. There are two ways to get
-the compiler's opinion into an editor.
+Name DSL files `*.rbst` (legacy `*.axum.rb` is still accepted) and connect your editor to `r2r lsp`
+(which routes `application`, `model`, `controller`, `concern`, `application_controller`, and
+`fragment dsl: :web` files to `axum_dsl lsp`). There are two ways to get the compiler's opinion into an editor.
 
 ## The working path: `check --format json --types`
 
@@ -47,15 +48,30 @@ compiler says about the **buffer** you are editing, not the file on disk:
   `query` or `execute` shows its kind, `args`, result, where it is declared and the SQL the compiler holds
   (a relation block's SQL is the rendered text; a `destroy` lists its statements in the order they run). The
   statement table comes from the compiled result, so it exists while the project compiles;
+- hover on anything the compiler derived (a record field, an association, an attachment, a statement, a derived path
+  param, an expr) lists the nodes it takes its type from and the rule that did it (`select`, `widen bool->i64`,
+  `has_one_attached ...`, `include`), the same chain as `axum_dsl graph --why NODE` ([the command line](cli.md));
+  hover on an `@x` view input lists the views that read it;
 - definition (`textDocument/definition`) answers, in the file that holds it: a call to a `query`/`execute`
   -> its declaration; a call to a `def` -> the def (the open file's first); `render :name` -> the view file;
-  `params: :Group` and `skip: [:filter]` -> their declarations; `before :name` -> the `def` of that name; a
-  `current` reader (`current_user`) -> its `current` declaration. Anything else answers `null`;
-- completion is by context: the declarations allowed where the cursor sits (`field` inside a `params`
-  block, the top-level calls elsewhere), a field's types after `field :x, `, and its keywords after the
-  type. A body block offers nothing yet;
-- requests it does not implement (inlay hints, formatting, document symbols, ...) answer
-  `null` or an empty list, and unknown requests answer "method not found".
+  `params: :Group` and `skip: [:filter]` -> their declarations; `before_action :name` -> the `def` of that name;
+  route `controller: "Rooms"`, `action: :show`, and `resources :rooms` -> the controller file/action; a
+  `current` reader (`current_user`) -> its `current` declaration; a derived thing -> where the thing it takes its type
+  from is written, such as the column a relation selects. Anything else answers `null`;
+- references (`textDocument/references`) answers reverse TypeGraph edges on a column or `expr`, plus cross-file
+  references for `query`/`execute`, `params`, `current` readers, and `def`/`before_action` names;
+- document symbols (`textDocument/documentSymbol`) builds a hierarchical outline of `application`/`model`/`controller`/
+  `concern`/`params`/`table`/`record` blocks, routes, queries/executes, fields, and `def` methods;
+- inlay hints (`textDocument/inlayHint`) shows inferred `: Type` annotations on parameter declarations and local
+  variable assignments inside bodies;
+- code actions (`textDocument/codeAction`) turns compiler "did you mean" diagnostic suggestions into one-click
+  quick-fix edits;
+- completion is by context: declarations allowed in the enclosing block (`top`, `model`, `controller`, `concern`,
+  `params`, `resources`, `cable`, `channel`), field types/keywords inside `params`, and inside bodies: view names
+  after `render :`, params keys after `params[:`, record/table fields after `var.`, declared queries/executes,
+  `current` readers, defs, and `WebBody` built-ins;
+- unimplemented standard requests (formatting, rename, ...) answer `null` or an empty list, and unknown requests
+  answer "method not found".
 
 Set `AXUM_DSL_LSP_LOG=FILE` to append everything received and sent to `FILE`, with start/stop lines and any
 crash.
@@ -63,9 +79,20 @@ crash.
 Attach it as a separate language server for `*.axum.rb`, language Ruby for highlighting, command `axum_dsl
 lsp`, no arguments, stdio.
 
-## What the eventual server will drive
+**The editor runs the INSTALLED gem**, not the checkout, so a change to the compiler reaches the editor only after a
+reinstall. `r2r-laws` (the gem `axum_dsl` depends on) must be built and installed first:
+
+```sh
+(cd ../r2r-laws && gem build r2r-laws.gemspec --output /tmp/r2r-laws.gem && gem install --no-document /tmp/r2r-laws.gem)
+gem build axum_dsl.gemspec --output /tmp/axum_dsl.gem && gem install --no-document /tmp/axum_dsl.gem
+```
+
+Restart the language server (usually the editor) afterwards.
+
+## What the server reads
 
 The compiler's signature table (`SIG` in `lib/axum_dsl/schema.rb`) and `Body::ALLOWED_METHODS` already
 hold every call, keyword and body method with one sentence each (`lib/axum_dsl/docs.rb`), which is what
-the language server, the generated skill and completion read. Diagnostics, hover and completion are
-implemented (`test/test_lsp.rb` drives `axum_dsl lsp` as a process and asserts them); inlay hints, formatting and document symbols are still to come, and there is no `make e2e-lsp` yet.
+the language server, the generated skill and completion read. Diagnostics, hover, completion (declarations and bodies), definition, references, document symbols, inlay hints,
+and quick-fix code actions are implemented (`test/test_lsp.rb` and `test/test_lsp_incremental.rb` drive the server
+over stdio and against `campfire_axum_dsl`); formatting and rename are still to come.

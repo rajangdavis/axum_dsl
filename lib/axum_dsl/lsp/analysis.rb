@@ -10,7 +10,8 @@ module AxumDsl
     # The text compiled is the editor's buffer, not the file on disk (Lsp::Sources, which the reader consults).
     class Analysis
       # message: the text without the "FILE:LINE:COL:" prefix. end_col is 1-based exclusive, on the same line.
-      # severity is LSP's: 1 an error, 2 a warning, 3 a notice. code is the compiler's own, when it has one.
+      # severity is LSP's: 1 an error, 2 a warning, 3 information, 4 a hint (a notice: the editor shows it on hover only, and it
+      # is not listed in the problems panel). code is the compiler's own, when it has one.
       Diagnostic = Struct.new(:line, :col, :end_col, :message, :suggestions, :severity, :code, keyword_init: true) do
         def initialize(**kw)
           super
@@ -28,7 +29,11 @@ module AxumDsl
       # root: the file to compile from when this document is a fragment that a root splices in (Root finds it).
       # The buffer stands in for the document's file, so the root reads it, and only the diagnostics that belong
       # to this document are kept.
-      def initialize(path, text, root: nil)
+      #
+      # apart: the document is a file of an app (`model`, `controller` ...) with no app to be a file of: nothing
+      # splices it in and no folder above it holds config/application.rbst. It is not compiled, since compiled on its
+      # own it would be asked for what only an app has (a server name); one warning says so instead.
+      def initialize(path, text, root: nil, apart: false)
         @path = path
         @real = AxumDsl.canon(path)
         @root = root
@@ -39,7 +44,7 @@ module AxumDsl
         @ir = nil
         @collector = nil
         @graph = TypeGraph.new # how the types derive (hover, definition and references read it)
-        compile
+        apart ? @diagnostics = [no_app] : compile
       end
 
       def ok? = @ok
@@ -59,7 +64,7 @@ module AxumDsl
       # The DSL files the compile read (the document included), absolute.
       def dsl_files
         files = @ir ? @ir["inputs"].to_a : all_entries.map { |e| e[:file] }
-        ([*files, @real].select { |f| f.end_with?(AxumSource::GLOB.delete_prefix("*")) }).uniq
+        ([*files, @real].select { |f| AxumSource.dsl_file?(f) }).uniq
       end
 
       private
@@ -77,6 +82,14 @@ module AxumDsl
         @diagnostics = [internal(e)] # a compiler bug must not take the editor down
       end
 
+      def no_app
+        kind = Prism.parse(@text).value.statements.body.first.name
+        Diagnostic.new(line: 1, col: 1, end_col: token_end(1, 1), severity: 2,
+                       message: "no DSL declared for this file: `#{kind}` is a file of an axum app, and no folder above this one " \
+                                "holds #{R2rCore::Layout::AXUM.root_file}. It is not checked until it is in an app " \
+                                "(a model under app/models/, a controller under app/controllers/)")
+      end
+
       # The warnings and notices `check` would print for this file, as LSP information and warnings. A notice
       # names the file it belongs to (a use_dsl fragment, a binding), and only this document's are published
       # here: another file's own analysis is what speaks for it when it is open.
@@ -85,7 +98,7 @@ module AxumDsl
           next unless AxumDsl.canon(note.path) == @real
 
           Diagnostic.new(line: note.line, col: note.col, end_col: token_end(note.line, note.col),
-                         message: note.message, severity: note.level == :warning ? 2 : 3, code: note.code)
+                         message: note.short || note.message, severity: note.level == :warning ? 2 : 4, code: note.code)
         end
       rescue CompileError
         [] # a malformed AXUM_DSL_WARN/AXUM_DSL_NOTICE gate: `check` refuses it, so the editor gets no notes

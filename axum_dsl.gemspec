@@ -20,7 +20,7 @@ Gem::Specification.new do |spec|
   spec.metadata["source_code_uri"] = "https://github.com/rajangdavis/axum_dsl"
 
   # Bindings are not shipped: they belong to the project that uses them (a bindings/ folder next to the DSL
-  # file; examples/bindings/ shows the format). The skill generator reads spec/shims/.
+  # file; examples/case/bindings/ shows the format). The skill generator reads spec/shims/.
   spec.files = Dir["{exe,lib}/**/*", "spec/shims/*.yml", "docs/**/*.md", "README.md", "LICENSE*"].select { |f| File.file?(f) }
   spec.bindir = "exe"
   spec.executables = ["axum_dsl"]
@@ -31,5 +31,6 @@ Gem::Specification.new do |spec|
   # resolved (1.9.x); widen it only after `make check` passes on the newer one.
   spec.add_dependency "prism", "~> 1.9"
   spec.add_dependency "sorbet-runtime", ">= 0.5"
+  spec.add_dependency "r2r-core", "~> 0.1"
   spec.add_dependency "r2r-laws", "~> 0.1"
 end

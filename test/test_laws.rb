@@ -11,7 +11,7 @@ require "open3"
 require "axum_dsl"
 
 class TestLaws < Minitest::Test
-  EXAMPLE = File.expand_path("../examples/laws.axum.rb", __dir__)
+  EXAMPLE = File.expand_path("../examples/laws/config/application.rbst", __dir__)
 
   def emit(src)
     Dir.mktmpdir("laws") do |dir|
@@ -212,16 +212,16 @@ class TestLaws < Minitest::Test
     end
   end
 
-  # The query laws hold on a seeded database (a second migration in a copy of the example's folder), and a relation
+  # The query laws hold on a seeded database (a second migration in a copy of the example's db folder), and a relation
   # port that orders the other way round is caught.
   def test_cargo_runs_the_query_laws_and_catches_a_wrong_port
     skip "set AXUM_CARGO=1 to build and run the laws" unless ENV["AXUM_CARGO"]
 
     Dir.mktmpdir("qlaws-cargo") do |dir|
-      FileUtils.cp_r(File.expand_path("../examples/notes", __dir__), dir)
+      FileUtils.cp_r(File.expand_path("../examples/query_laws/db", __dir__), dir)
       rows = (1..9).map { |i| "(#{i}, 'note #{i}', '2026-01-0#{i}', #{i.odd? ? "'t'" : 'NULL'})" }.join(", ")
-      File.write(File.join(dir, "notes/db/migrate/002_seed.sql"), "INSERT INTO notes (id, body, created_at, tag) VALUES #{rows};\n")
-      src = File.read(File.expand_path("../examples/query_laws.axum.rb", __dir__))
+      File.write(File.join(dir, "db/migrate/002_seed.sql"), "INSERT INTO notes (id, body, created_at, tag) VALUES #{rows};\n")
+      src = File.read(File.expand_path("../examples/query_laws/config/application.rbst", __dir__))
       ok, out = cargo_test(src, dir, "good", "DATABASE_PATH" => File.join(dir, "good.sqlite3"))
       assert ok, out
       assert_match(/test result: ok\. 2 passed/, out)

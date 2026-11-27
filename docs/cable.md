@@ -194,10 +194,17 @@ ones it reads (an unread parameter is refused, as an unread local is):
 - A callback other than `stream_from` and `stream_for` ends in anything; it may leave early with a bare `return` in a
   guard clause (`return if cond`).
 - A callback may call a `query` or `execute` (the statement runs on the pool, as a route's does), `broadcast`,
-  `broadcast_to`, `broadcast_turbo`, `close_remote_connections`, `render_string` and the signing calls; it has no request, so it cannot read a cookie
+  `broadcast_to`, `broadcast_turbo`, `close_remote_connections`, `render_to_string` and the signing calls; it has no request, so it cannot read a cookie
   or `request_ip`.
 
 ## Broadcasting
+
+A model method that broadcasts (Rails' `Message#broadcast_create`) is a `def` the route calls after the create has
+committed, as Rails' controller does: `broadcast_create(message_id, request_base_url)`. A def is expanded inline in the
+route, so `broadcast_*` and `render_to_string` work in it. Two rules keep it Rails-shaped: a broadcast inside a
+`transaction` block is refused (Rails broadcasts after the commit; call the def after the block), and a def that
+broadcasts does not read the request itself (`request_base_url`, `current_user`): the route passes the value as an
+argument.
 
 The hub is part of the endpoint, so a file that broadcasts must declare a `cable`. Three calls send, in a route, a `before`
 filter or a channel callback:
@@ -212,7 +219,7 @@ broadcast_to "action" => "start", "user" => json_object("id" => user.id, "name" 
 # Turbo::StreamsChannel.broadcast_append_to([room, :messages], target: ..., partial: ...)
 broadcast_turbo global_id_param("Rooms::Open", room.id, app: "campfire"), :messages,
                 action: :append, target: "messages_rooms_open_#{room.id}",
-                html: render_string(:message, locals: { message: message }), maintain_scroll: true
+                html: render_to_string(:message, locals: { message: message }), maintain_scroll: true
 ```
 
 - `broadcast(name, "key" => value, ...)` sends a JSON object. A value is a string, a number or a bool; `json_object("key" =>
@@ -227,7 +234,7 @@ broadcast_turbo global_id_param("Rooms::Open", room.id, app: "campfire"), :messa
   markup and is required for every action but `:remove`, which writes no template. `maintain_scroll: true` writes
   `maintain_scroll="true"` (the one extra attribute Campfire uses). The attributes come in turbo-rails' order: `maintain_scroll`,
   then `action`, then `target`; the target is HTML-escaped. When `html:` is written directly as
-  `render_string(...)`, the render is skipped when no subscription is listening on the stream, so a POST with no open
+  `render_to_string(...)`, the render is skipped when no subscription is listening on the stream, so a POST with no open
   socket does not build markup nobody will receive.
 - `broadcast_append_to`, `broadcast_prepend_to`, `broadcast_replace_to`, `broadcast_update_to` and `broadcast_remove_to`
   `(streamable, *parts, target:, html:, maintain_scroll:, app:)` are turbo-rails' own spellings of the five common actions, and
@@ -244,7 +251,7 @@ broadcast_turbo global_id_param("Rooms::Open", room.id, app: "campfire"), :messa
   # the same call, spelled out
   broadcast_turbo global_id_param(room.class_name, room.id, app: "campfire"), :messages, action: :remove, target: "message_#{id}"
   ```
-- `render_string(:message, locals: {...})` is the markup: a view rendered to a string, with no layout and no response. It is
+- `render_to_string(:message, locals: {...})` is the markup: a view rendered to a string, with no layout and no response. It is
   compiled into the crate and follows `render`'s rule for locals, partials and `{% for %}` (see [Views](views.md)); it is
   allowed in a route, a filter and a channel callback.
 
@@ -312,7 +319,7 @@ default) or `false`.
 - The authorization is the connection's current plus, optionally, room membership. There are no roles, and the
   channel's own checks (`reject` in a callback) are not expressible beyond `member_of:`.
 - A message is built from strings, numbers and bools (and `json_object` nesting); a list or a nil value is refused.
-- `render_string` is for markup that does not read the request: there is no request in a channel callback.
+- `render_to_string` is for markup that does not read the request: there is no request in a channel callback.
 
 ## In Campfire
 

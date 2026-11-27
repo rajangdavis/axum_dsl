@@ -90,8 +90,23 @@ module AxumDsl
         out.concat([
           "// Rails' valid_accept_header: an XHR with an Accept, or an Accept that is not a browser's (no `, */*`).",
           "fn axum_dsl_rack_accept_format(accept: &str, xhr: bool) -> bool {",
-          "    let packed: String = accept.chars().filter(|c| !c.is_whitespace()).collect();",
-          "    !packed.is_empty() && (xhr || !(packed.contains(\",*/*\") || packed.contains(\"*/*,\")))",
+          "    let mut has_any = false;",
+          "    let mut prev_exists = false;",
+          "    let mut prev_ends_wildcard = false;",
+          "    for part in accept.split(',') {",
+          "        let trimmed = part.trim();",
+          "        if !trimmed.is_empty() {",
+          "            has_any = true;",
+          "        }",
+          "        if !xhr {",
+          "            if (prev_exists && trimmed.starts_with(\"*/*\")) || prev_ends_wildcard {",
+          "                return false;",
+          "            }",
+          "            prev_ends_wildcard = trimmed.ends_with(\"*/*\");",
+          "            prev_exists = true;",
+          "        }",
+          "    }",
+          "    has_any",
           "}",
           ""
         ])
@@ -108,18 +123,20 @@ module AxumDsl
       out << "    let _ = is_get;"
       header = ->(name) { "request.headers().get(#{name}).and_then(|v| v.to_str().ok()).map(str::to_owned)" }
       if e["vary_accept"]
-        out << "    let accept = #{header.('header::ACCEPT')};"
         out << "    let xhr = request.headers().get(\"x-requested-with\").and_then(|v| v.to_str().ok()).map_or(false, |v| v.eq_ignore_ascii_case(\"xmlhttprequest\"));"
+        out << "    let accept_format = request.headers().get(header::ACCEPT).and_then(|v| v.to_str().ok()).map_or(false, |a| axum_dsl_rack_accept_format(a, xhr));"
         out << "    let named_format = request.uri().query().map_or(false, |q| q.split('&').any(|p| p == \"format\" || p.starts_with(\"format=\")))"
         out << "        || request.uri().path().rsplit('/').next().map_or(false, |last| last.contains('.'));"
       end
       out << "    let if_none_match = #{header.('header::IF_NONE_MATCH')};" if e["etag"]
       cookies = e["refresh_cookies"].to_a
       if !cookies.empty? || e["session_cookie"]
-        out << "    let cookie_header = request.headers().get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>().join(\"; \");"
-        out << "    let carried = |name: &str| -> Option<String> {"
-        out << "        cookie_header.split(';').filter_map(|pair| pair.trim().split_once('=')).find(|(key, _)| *key == name).map(|(_, value)| value.to_owned())"
-        out << "    };"
+        wanted = (cookies + [e["session_cookie"]].compact).uniq
+        wanted.each_with_index do |c, idx|
+          out << "    let __carried_#{idx}: Option<String> = request.headers().get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).filter_map(|pair| pair.trim().split_once('=')).find(|(key, _)| *key == #{s.(c)}).map(|(_, value)| value.to_owned());"
+        end
+        arms = wanted.each_with_index.map { |c, idx| "#{s.(c)} => __carried_#{idx}.clone()," }.join(" ")
+        out << "    let carried = |name: &str| -> Option<String> { match name { #{arms} _ => None } };"
       end
       out << "    let mut response = next.run(request).await;"
       # ActionDispatch::PublicExceptions writes public/404.html outside any controller: Content-Type `text/html; charset=UTF-8`
@@ -127,16 +144,19 @@ module AxumDsl
       out << "    if response.headers().get(header::CONTENT_TYPE).map_or(false, |v| v.as_bytes() == b\"text/html; charset=UTF-8\") {"
       out << "        return response;"
       out << "    }"
-      out << "    let content_type = response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or(\"\").to_ascii_lowercase();"
-      out << "    let html = content_type.contains(\"html\");"
       out << "    let #{buffers?(e) ? 'mut ' : ''}full_page = false;"
       if buffers?(e)
+        out << "    let starts_ci = |bytes: &[u8], prefix: &[u8]| bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix);"
+        out << "    let bufferable_type = response.headers().get(header::CONTENT_TYPE).map_or(false, |v| {"
+        out << "        let b = v.as_bytes();"
+        out << "        starts_ci(b, b\"text/html\") || starts_ci(b, b\"text/vnd.turbo-stream.html\") || starts_ci(b, b\"application/json\") || starts_ci(b, b\"text/javascript\")"
+        out << "    });"
         # Rack::ETag tags a 200/201 with a body whatever the method; only the 304 below is ConditionalGet's, for GET and HEAD.
         # The failed login (401) is a rendered page too, in the layout: it is read for the preload Link, and never tagged.
         out << "    if matches!(response.status().as_u16(), 200 | 201 | 401) && !response.headers().contains_key(header::CONTENT_ENCODING)"
         # Rack::ETag also tags a Turbo Stream answer (GET /rooms/:id/refresh) and a rendered script (the service worker);
         # file bodies stay unbuffered, as Rack skips to_path bodies.
-        out << "        && (content_type.starts_with(\"text/html\") || content_type.starts_with(\"text/vnd.turbo-stream.html\") || content_type.starts_with(\"application/json\") || content_type.starts_with(\"text/javascript\"))"
+        out << "        && bufferable_type"
         out << "    {"
         out << "        let (#{e['etag'] ? 'mut ' : ''}parts, body) = response.into_parts();"
         out << "        let bytes = match ::axum::body::to_bytes(body, #{BODY_LIMIT}).await {"
@@ -147,7 +167,10 @@ module AxumDsl
         # Only the application layout starts with a doctype; turbo-rails' frame layout (`<html><head>`) gets no Link.
         out << "        full_page = head.trim_start().starts_with(\"<!doctype html\");"
         if e["etag"]
-          out << "        if !bytes.is_empty() && matches!(parts.status.as_u16(), 200 | 201) && !parts.headers.contains_key(header::ETAG) && !parts.headers.contains_key(header::LAST_MODIFIED) {"
+          # Rack::ETag is a middleware a Live response (ActionController::Live) never goes through: the marker, still on the
+          # response here, keeps the digest off it; a route's own `etag(...)` is its stale? and still answers 304.
+          out << "        let live_marker = parts.headers.get(\"x-rack-defaults\").and_then(|v| v.to_str().ok()).map_or(false, |m| m.split(',').any(|token| token.trim() == \"live\"));"
+          out << "        if !live_marker && !bytes.is_empty() && matches!(parts.status.as_u16(), 200 | 201) && !parts.headers.contains_key(header::ETAG) && !parts.headers.contains_key(header::LAST_MODIFIED) {"
           out << "            if let Ok(value) = HeaderValue::from_str(&format!(\"W/\\\"{}\\\"\", axum_dsl_rack_digest(&bytes, full_page))) {"
           out << "                parts.headers.insert(header::ETAG, value);"
           out << "            }"
@@ -170,7 +193,7 @@ module AxumDsl
         out << "    }"
       end
       out << "    let status = response.status();"
-      out << "    let _ = (&status, full_page, html, content_type);"
+      out << "    let _ = (&status, full_page);"
       out << "    let headers = response.headers_mut();"
       # A route's `headers "X-Rack-Defaults" => "live, engine"` says which Rails controller family answered; the
       # marker never reaches the client. `live` is an ActionController::Live controller (Active Storage streaming,
@@ -199,14 +222,18 @@ module AxumDsl
         out << "    }"
       end
       if e["version"]
-        out << "    if let (false, Ok(value)) = (engine, HeaderValue::from_str(&settings().#{e['version']})) {"
-        out << "        headers.insert(\"x-version\", value);"
+        out << "    static X_VERSION_HDR: ::std::sync::OnceLock<Option<HeaderValue>> = ::std::sync::OnceLock::new();"
+        out << "    if !engine {"
+        out << "        if let Some(value) = X_VERSION_HDR.get_or_init(|| HeaderValue::from_str(&settings().#{e['version']}).ok()) {"
+        out << "            headers.insert(\"x-version\", value.clone());"
+        out << "        }"
         out << "    }"
       end
       if e["revision"]
-        out << "    if let (false, Ok(value)) = (engine, HeaderValue::from_str(&settings().#{e['revision']})) {"
-        out << "        if !value.is_empty() {"
-        out << "            headers.insert(\"x-rev\", value);"
+        out << "    static X_REV_HDR: ::std::sync::OnceLock<Option<HeaderValue>> = ::std::sync::OnceLock::new();"
+        out << "    if !engine {"
+        out << "        if let Some(value) = X_REV_HDR.get_or_init(|| HeaderValue::from_str(&settings().#{e['revision']}).ok().filter(|v| !v.is_empty())) {"
+        out << "            headers.insert(\"x-rev\", value.clone());"
         out << "        }"
         out << "    }"
       end
@@ -220,8 +247,8 @@ module AxumDsl
         out << "    }"
       end
       if e["vary_accept"]
-        out << "    if (status.is_success() && status != StatusCode::NO_CONTENT || status == StatusCode::UNAUTHORIZED) && !named_format && accept.as_deref().map_or(false, |a| axum_dsl_rack_accept_format(a, xhr)) {"
-        out << "        let varies = headers.get_all(header::VARY).iter().any(|v| v.to_str().map_or(false, |v| v.to_ascii_lowercase().contains(\"accept\")));"
+        out << "    if (status.is_success() && status != StatusCode::NO_CONTENT || status == StatusCode::UNAUTHORIZED) && !named_format && accept_format {"
+        out << "        let varies = headers.get_all(header::VARY).iter().any(|v| v.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b\"accept\")));"
         out << "        if !varies {"
         out << "            headers.append(header::VARY, HeaderValue::from_static(\"Accept\"));"
         out << "        }"
@@ -236,11 +263,19 @@ module AxumDsl
       unless cookies.empty? && !e["session_cookie"]
         redirect_to_login = "(status.is_redirection() && headers.get(header::LOCATION).and_then(|v| v.to_str().ok()).map_or(false, |l| l.ends_with(\"/session/new\")))"
         out << "    if (status.as_u16() < 400 || status == StatusCode::UNAUTHORIZED || from_action) && !#{redirect_to_login} {"
-        out << "        let written = |headers: &::axum::http::HeaderMap, name: &str| headers.get_all(header::SET_COOKIE).iter().any(|v| v.to_str().map_or(false, |v| v.starts_with(&format!(\"{name}=\"))));"
+        out << "        let written = |headers: &::axum::http::HeaderMap, name: &str| headers.get_all(header::SET_COOKIE).iter().any(|v| v.to_str().map_or(false, |v| v.starts_with(name) && v.as_bytes().get(name.len()) == Some(&b'=')));"
+        out << "        let cookie_hdr = |prefix: &[u8], value: &str| -> Option<HeaderValue> {"
+        out << "            const SUFFIX: &[u8] = b\"; Path=/; Max-Age=#{PERMANENT_MAX_AGE}; SameSite=Lax; HttpOnly\";"
+        out << "            let mut buf = Vec::with_capacity(prefix.len() + value.len() + SUFFIX.len());"
+        out << "            buf.extend_from_slice(prefix);"
+        out << "            buf.extend_from_slice(value.as_bytes());"
+        out << "            buf.extend_from_slice(SUFFIX);"
+        out << "            HeaderValue::from_bytes(&buf).ok()"
+        out << "        };"
         cookies.each do |name|
           out << "        if !engine && !unauthenticated && !written(headers, #{s.(name)}) {"
           out << "            if let Some(value) = carried(#{s.(name)}) {"
-          out << "                if let Ok(line) = HeaderValue::from_str(&format!(\"{}={}; Path=/; Max-Age=#{PERMANENT_MAX_AGE}; SameSite=Lax; HttpOnly\", #{s.(name)}, value)) {"
+          out << "                if let Some(line) = cookie_hdr(b#{s.("#{name}=")}, &value) {"
           out << "                    headers.append(header::SET_COOKIE, line);"
           out << "                }"
           out << "            }"
@@ -250,13 +285,18 @@ module AxumDsl
           name = e["session_cookie"]
           # A route that writes the session cookie with an empty value (no cookie came for it to pass on) has written
           # nothing: drop that line, so the cookie is passed on or made fresh below rather than read as cleared.
-          out << "        let (bare, empty) = (format!(\"{}=\", #{s.(name)}), format!(\"{}=;\", #{s.(name)}));"
-          out << "        let kept: Vec<HeaderValue> = headers.get_all(header::SET_COOKIE).iter().filter(|v| v.to_str().map_or(true, |v| v != bare && !v.starts_with(&empty))).cloned().collect();"
-          out << "        headers.remove(header::SET_COOKIE);"
-          out << "        for line in kept { headers.append(header::SET_COOKIE, line); }"
+          out << "        if headers.contains_key(header::SET_COOKIE) {"
+          out << "            const BARE: &str = #{s.("#{name}=")};"
+          out << "            const EMPTY: &str = #{s.("#{name}=;")};"
+          out << "            if headers.get_all(header::SET_COOKIE).iter().any(|v| v.to_str().map_or(false, |v| v == BARE || v.starts_with(EMPTY))) {"
+          out << "                let kept: Vec<HeaderValue> = headers.get_all(header::SET_COOKIE).iter().filter(|v| v.to_str().map_or(true, |v| v != BARE && !v.starts_with(EMPTY))).cloned().collect();"
+          out << "                headers.remove(header::SET_COOKIE);"
+          out << "                for line in kept { headers.append(header::SET_COOKIE, line); }"
+          out << "            }"
+          out << "        }"
           out << "        if !written(headers, #{s.(name)}) && !(engine && !write_session && carried(#{s.(name)}).map_or(false, |v| !v.is_empty())) {"
           out << "            let value = carried(#{s.(name)}).filter(|v| !v.is_empty()).unwrap_or_else(axum_dsl_random_token);"
-          out << "            if let Ok(line) = HeaderValue::from_str(&format!(\"{}={}; Path=/; Max-Age=#{PERMANENT_MAX_AGE}; SameSite=Lax; HttpOnly\", #{s.(name)}, value)) {"
+          out << "            if let Some(line) = cookie_hdr(b#{s.("#{name}=")}, &value) {"
           out << "                headers.append(header::SET_COOKIE, line);"
           out << "            }"
           out << "        }"

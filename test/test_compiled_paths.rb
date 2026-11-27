@@ -377,7 +377,7 @@ class TestCompiledPaths < Minitest::Test
       get "/n" do
         note = find_note(id: 1)
         if note.nil?
-          halt(404, "no such note")
+          render plain: "no such note", status: :not_found
         else
           json(note)
         end
@@ -497,7 +497,7 @@ class TestCompiledPaths < Minitest::Test
       post "/notes", params: :MessageIn do
         note = find_note(id: 1)
         if note.nil?
-          halt(404, "no such note")
+          render plain: "no such note", status: :not_found
         else
           note_id = note.id
           count = transaction do
@@ -574,7 +574,7 @@ class TestCompiledPaths < Minitest::Test
     main = narrow(NARROW_NOTES + <<~RB)
       get "/n" do
         note = find_note(id: 1)
-        return halt(404, "no such note") if note.nil?
+        return render plain: "no such note", status: :not_found if note.nil?
         json(note)
       end
 
@@ -944,7 +944,7 @@ class TestCompiledPaths < Minitest::Test
 
   def test_a_status_in_a_before_filter_that_continues_is_applied_to_the_passed_through_response
     main = compile(<<~RB)
-      before do
+      before_action do
         status(:accepted)
         "ok"
       end
@@ -957,7 +957,7 @@ class TestCompiledPaths < Minitest::Test
     set = main.index("*response.status_mut() = ::axum::http::StatusCode::ACCEPTED;") or
       flunk "the filter's status is not applied to the response"
     assert_operator set, :>, ran, "the status is set on the response the route answered with, after it ran"
-    int = compile("before do\n  status(202)\n  \"ok\"\nend\n\nget \"/\" do\n  text(\"hi\")\nend\n")
+    int = compile("before_action do\n  status(202)\n  \"ok\"\nend\n\nget \"/\" do\n  text(\"hi\")\nend\n")
     assert_includes int, "*response.status_mut() = ::axum::http::StatusCode::from_u16(202).unwrap();"
   end
 
@@ -1105,12 +1105,12 @@ class TestCompiledPaths < Minitest::Test
         field :id, :string, in: :path
       end
 
-      before :authenticate do
-        return redirect("/login") if cookie(:who).nil?
+      before_action :authenticate do
+        return redirect_to("/login") if cookie(:who).nil?
         "continue"
       end
 
-      before do
+      before_action do
         content_type(:json)
         "ok"
       end
@@ -1142,7 +1142,7 @@ class TestCompiledPaths < Minitest::Test
   # No earlier test had exactly one entry: two routes join with `||`, and a serve_file contributes GET and HEAD.
   def test_a_single_skip_condition_is_not_parenthesized
     main = compile(<<~RB)
-      before :authenticate do
+      before_action :authenticate do
         "continue"
       end
 
@@ -1169,8 +1169,8 @@ class TestCompiledPaths < Minitest::Test
         field :message_id, :i64, in: :path
       end
 
-      before :authenticate do
-        return redirect("/login") if cookie(:who).nil?
+      before_action :authenticate do
+        return redirect_to("/login") if cookie(:who).nil?
         "continue"
       end
 
@@ -1192,8 +1192,8 @@ class TestCompiledPaths < Minitest::Test
         request_ip
       end
 
-      before :authenticate do
-        return redirect("/login") if current(:who).nil?
+      before_action :authenticate do
+        return redirect_to("/login") if current(:who).nil?
         "continue"
       end
 
@@ -1203,7 +1203,7 @@ class TestCompiledPaths < Minitest::Test
     RB
     assert_includes main, %q{axum_dsl_require_current(__currents.who.get_or_try_init(}
     assert_includes main, %q{).await?.clone(), "who")?}, "the route gets the value, not an Option"
-    assert_includes main, "fn axum_dsl_require_current<T>(value: Option<T>, name: &str) -> Result<T, String> {"
+    assert_includes main, "fn axum_dsl_require_current<T>(value: Option<T>, name: &str) -> Result<T, AppError> {"
     assert_includes main, %q{get_or_try_init(|| axum_dsl_current_who(&__headers, __peer, &__currents)).await?.clone()},
                     "the filter still reads the nil-able value"
     refute_match(/match __currents\.who[^\n]*None =>/, main, "the route does not unwrap or match the Option")
@@ -1217,8 +1217,8 @@ class TestCompiledPaths < Minitest::Test
         request_ip
       end
 
-      before :authenticate do
-        return redirect("/login") if current(:who).nil?
+      before_action :authenticate do
+        return redirect_to("/login") if current(:who).nil?
         "continue"
       end
 
@@ -1257,12 +1257,53 @@ class TestCompiledPaths < Minitest::Test
       end
     RB
     assert_includes main, "::tokio::sync::OnceCell<Flags>,", "the cell holds the record, not an Option"
-    assert_includes main, %q{None => Err("the flags were not read back".to_string()),}, "the same Err(String) a raise returns"
+    assert_includes main, %q{None => Err(AppError::Runtime("the flags were not read back".to_string())),}, "the same Err a raise returns"
     assert_includes main, "Some(__row) => Ok(__row),"
-    assert_includes main, %q{return Err("the flags were not read back".to_string())}, "raise compiles to the same Err"
+    assert_includes main, %q{return Err(AppError::Runtime("the flags were not read back".to_string()))}, "raise compiles to the same Err"
+  end
+
+  # A body's failure is a typed AppError (docs/body-language.md): `raise` is Runtime, a database error is classified
+  # by from_sqlite (a UNIQUE or PRIMARY KEY violation is RecordNotUnique), and the 500 carries the same text as before.
+  def test_a_failing_body_has_a_typed_app_error
+    main = compile(MISSING_DECLS + <<~RB)
+      execute :touch_flags, args: { id: :i64 }, sql: "UPDATE flags SET title = title WHERE id = :id"
+
+      get "/r" do
+        flags = flags_for(id: 2) || raise("the flags were not read back")
+        later do
+          touch_flags(id: 1)
+        end
+        text(flags.title)
+      end
+    RB
+    assert_includes main, "enum AppError {\n    RecordNotFound { query: &'static str },\n    RecordNotUnique(String),\n    InvalidSignature,\n    RecordInvalid(String),\n    KeyError(String),\n    Runtime(String),\n    Other(String),\n}"
+    assert_equal 1, main.scan("enum AppError {").size, "emitted once"
+    assert_includes main, "impl std::fmt::Display for AppError {"
+    assert_includes main, "fn from_sqlite(kind: &str, name: &str, e: rusqlite::Error) -> AppError {"
+    assert_includes main, "rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE"
+    assert_includes main, "rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY"
+    assert_includes main, "AppError::RecordNotUnique(message)"
+    assert_includes main, "out.map_err(|e| AppError::from_sqlite(kind, name, e))"
+    assert_includes main, "async fn query_flags_for(id: i64) -> Result<Option<Flags>, AppError> {"
+    assert_includes main, %q{return Err(AppError::Runtime("the flags were not read back".to_string()))}
+    assert_includes main, "fn internal_error(message: &AppError) -> ::axum::response::Response {"
+    assert_includes main, "let mut response = ::axum::response::IntoResponse::into_response(message.to_string());", "the 500 body is the message text, as before"
+    assert_includes main, "Err(message) => error_response(&message),"
+    assert_includes main, "let __later: Result<(), AppError> ="
+    refute_includes main, "Result<::axum::response::Response, String>"
+  end
+
+  def test_a_crate_whose_bodies_cannot_fail_has_no_app_error
+    main = compile(<<~RB)
+      get "/" do
+        text("hi")
+      end
+    RB
+    refute_includes main, "AppError"
   end
 
   def test_a_nil_able_current_is_unchanged_beside_missing
+
     main = compile(MISSING_DECLS + <<~RB)
       current :flags, returns: :Flags? do
         flags_for(id: 1)
@@ -1298,7 +1339,7 @@ class TestCompiledPaths < Minitest::Test
         field :id, :string, in: :path
       end
 
-      before :authenticate do
+      before_action :authenticate do
         "continue"
       end
 
@@ -1321,8 +1362,8 @@ class TestCompiledPaths < Minitest::Test
         request_ip
       end
 
-      before :authenticate do
-        return redirect("/session/new") if current(:who).nil?
+      before_action :authenticate do
+        return redirect_to("/session/new") if current(:who).nil?
         "continue"
       end
 
@@ -1330,19 +1371,20 @@ class TestCompiledPaths < Minitest::Test
         text("ok")
       end
     RB
-    assert_includes main, "let response = match (async || -> Result<::axum::response::Response, String> {"
+    assert_includes main, "let response = match (async || -> Result<::axum::response::Response, AppError> {"
+    assert_includes main, "let __headers = &__parts.headers;", "a continuing filter borrows request headers instead of cloning HeaderMap"
     assert_includes main, "return Ok({ let mut __redirect = "
-    assert_includes main, "Ok(next.run(request).await)"
+    assert_includes main, "Ok(next.run(::axum::http::Request::from_parts(__parts, __body)).await)"
     assert_includes main, "Ok(response) => response,"
     assert_includes main, "Err(message) => return error_response(&message),", "an error answers immediately, before the filter's own status/headers"
-    refute_includes main, "Result<(), String> {", "a continuing filter yields the response it passes on"
+    refute_includes main, "Result<(), AppError> {", "a continuing filter yields the response it passes on"
   end
 
   # AX14 follow-up: a static mount is covered by a named filter's layer too, so the mount takes `skip:`.
   # The emitted skip covers GET of the prefix and of its subtree, which keeps /assets public.
   def test_a_static_mount_skips_a_named_filter_for_the_prefix_and_its_subtree
     files = compile_files(<<~RB, extra: { "public/app.css" => "body { color: red }" })
-      before :authenticate do
+      before_action :authenticate do
         "continue"
       end
 
@@ -1364,7 +1406,7 @@ class TestCompiledPaths < Minitest::Test
   # aside for every GET route. That cannot be scoped, so it is refused; without skip the mount is fine.
   def test_a_root_static_mount_cannot_take_a_skip
     message = refusal(<<~RB, extra: { "public/app.css" => "body { color: red }" })
-      before :authenticate do
+      before_action :authenticate do
         "continue"
       end
 
@@ -1388,7 +1430,7 @@ class TestCompiledPaths < Minitest::Test
 
     # An empty skip is not a skip: the refusal is for a non-empty `skip:` only.
     files = compile_files(<<~RB, extra: { "public/app.css" => "body { color: red }" })
-      before :authenticate do
+      before_action :authenticate do
         "continue"
       end
 

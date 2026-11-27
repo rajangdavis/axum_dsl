@@ -1,17 +1,17 @@
 #!/bin/sh
-# L5 end to end for the service the DSL generates from examples/upload.axum.rb: a multipart form with a file
+# L5 end to end for the service the DSL generates from examples/upload/config/application.rbst: a multipart form with a file
 # (curl -F) reaches its params group, the file arrives with its name, type, size and Active Storage's MD5 checksum,
 # an empty file input is nil, a urlencoded body still works, `_method=patch` in a multipart body reaches the patch
 # route, `store` writes the file at <root>/<key[0,2]>/<key[2,2]>/<key> with a blob and an attachment row behind
 # it, and a repeated `user_ids[]` key is a list in both encodings. Exit zero only when every check passed.
 # Needs curl; the checksum check needs openssl and base64.
 # usage: sh test/e2e_upload.sh [CRATE_DIR]      (default /tmp/axum_dsl_upload-out)
-# Build the crate first:  ruby exe/axum_dsl build examples/upload.axum.rb -o /tmp/axum_dsl_upload-out
+# Build the crate first:  ruby exe/axum_dsl build examples/upload/config/application.rbst -o /tmp/axum_dsl_upload-out
 set -eu
 
 dir=${1:-/tmp/axum_dsl_upload-out}
 host=127.0.0.1
-port=8111        # examples/upload.axum.rb: `set :port, 8111`
+port=8111        # examples/upload/config/application.rbst: `set :port, 8111`
 name=upload
 base="http://$host:$port"
 

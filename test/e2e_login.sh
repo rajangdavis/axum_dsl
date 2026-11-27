@@ -1,18 +1,18 @@
 #!/bin/sh
-# L5 end to end for the session service the DSL generates from examples/login.axum.rb: sign up, refuse a wrong
+# L5 end to end for the session service the DSL generates from examples/login/config/application.rbst: sign up, refuse a wrong
 # password, log in and receive a signed `session_token` cookie (HttpOnly, SameSite=Lax, Path=/), read /me with it,
 # be redirected without it and with a tampered or foreign-keyed one, log out and find the old cookie dead (its
 # session row is gone), see the Fetch Metadata guard refuse a cross-site write and pass a same-origin one, and see a
 # SECRET_KEY_BASE shorter than 32 bytes stop the server at startup with exit status 2. Exit zero only when every
 # check passed. Needs curl.
 # usage: sh test/e2e_login.sh [CRATE_DIR]      (default /tmp/axum_dsl_login-out)
-# Build the crate first:  ruby exe/axum_dsl build examples/login.axum.rb -o /tmp/axum_dsl_login-out
+# Build the crate first:  ruby exe/axum_dsl build examples/login/config/application.rbst -o /tmp/axum_dsl_login-out
 set -eu
 
 dir=${1:-/tmp/axum_dsl_login-out}
 host=127.0.0.1
-port=8086        # examples/login.axum.rb: `set :port, 8086`
-name=login       # examples/login.axum.rb: `server "login"` names the crate, so names this binary
+port=8086        # examples/login/config/application.rbst: `set :port, 8086`
+name=login       # examples/login/config/application.rbst: `server "login"` names the crate, so names this binary
 base="http://$host:$port"
 key=0123456789abcdef0123456789abcdef0123456789
 other_key=abcdef0123456789abcdef0123456789abcdef01
@@ -68,7 +68,7 @@ req() {
 
 if listening; then
 	echo "FAIL: something is already listening on $host:$port, so the service under test cannot bind it."
-	echo "      examples/login.axum.rb fixes the port with \`set :port, 8086\`, and this test has no other."
+	echo "      examples/login/config/application.rbst fixes the port with \`set :port, 8086\`, and this test has no other."
 	exit 1
 fi
 

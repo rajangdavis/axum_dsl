@@ -1,5 +1,5 @@
 #!/bin/sh
-# L5 end to end for the axum service the DSL generates from examples/hatches.axum.rb, the example that
+# L5 end to end for the axum service the DSL generates from examples/hatches/config/application.rbst, the example that
 # carries every escape hatch: injected Rust (rust_crate, rust_item, rust_fn), a hand-written module
 # (rust_file), subprocesses (cmd_fn, script_fn) and a file read on each call (file). Start it, speak HTTP
 # to it, and assert the value each hatch computes. The subprocess routes also get values built to break a
@@ -7,13 +7,13 @@
 # text. Exit zero only when every check passed. Needs curl or ruby; the `ruby` script_fn is checked only
 # where a ruby runs under the service's reduced environment (PATH alone).
 # usage: sh test/e2e_hatches.sh [CRATE_DIR]      (default /tmp/axum_dsl_hatches-out)
-# Build the crate first:  ruby exe/axum_dsl build examples/hatches.axum.rb -o /tmp/axum_dsl_hatches-out
+# Build the crate first:  ruby exe/axum_dsl build examples/hatches/config/application.rbst -o /tmp/axum_dsl_hatches-out
 set -eu
 
 dir=${1:-/tmp/axum_dsl_hatches-out}
 host=127.0.0.1
-port=8083        # examples/hatches.axum.rb: `set :port, 8083`
-name=hatches  # examples/hatches.axum.rb: `server "hatches"` names the crate, so names this binary
+port=8083        # examples/hatches/config/application.rbst: `set :port, 8083`
+name=hatches  # examples/hatches/config/application.rbst: `server "hatches"` names the crate, so names this binary
 base="http://$host:$port"
 repo=$(dirname "$0")/..
 
@@ -38,10 +38,10 @@ fixture="$repo/examples/hatches/motd.txt"
 # src/shout.rs byte for byte.
 grep -q '^heck = "0.5"' "$dir/Cargo.toml" || fail "$dir/Cargo.toml has no heck = \"0.5\" line: rust_crate did not reach the manifest"
 [ -f "$dir/src/shout.rs" ] || fail "$dir/src/shout.rs is missing: rust_file did not copy the module into the crate"
-cmp -s "$dir/src/shout.rs" "$repo/examples/rust/shout.rs" || fail "$dir/src/shout.rs differs from examples/rust/shout.rs"
+cmp -s "$dir/src/shout.rs" "$repo/examples/hatches/rust/shout.rs" || fail "$dir/src/shout.rs differs from examples/hatches/rust/shout.rs"
 # `file` is copied into the crate at its declared path; the service reads it from its working directory.
-[ -f "$dir/hatches/motd.txt" ] || fail "$dir/hatches/motd.txt is missing: file did not copy the source into the crate"
-cmp -s "$dir/hatches/motd.txt" "$fixture" || fail "$dir/hatches/motd.txt differs from examples/hatches/motd.txt"
+[ -f "$dir/motd.txt" ] || fail "$dir/motd.txt is missing: file did not copy the source into the crate"
+cmp -s "$dir/motd.txt" "$fixture" || fail "$dir/motd.txt differs from examples/hatches/motd.txt"
 
 # --- how this script speaks HTTP and probes the port ------------------------------------------
 # curl is the house tool; ruby is the fallback, and the one HTTP client make has certainly just
@@ -102,7 +102,7 @@ trap 'exit 129' HUP
 # a reason to test somebody else's service.
 if listening; then
 	echo "FAIL: something is already listening on $host:$port, so the service under test cannot bind it."
-	echo "      examples/hatches.axum.rb fixes the port with \`set :port, 8083\`, and this test has no other."
+	echo "      examples/hatches/config/application.rbst fixes the port with \`set :port, 8083\`, and this test has no other."
 	echo "      Nothing was started by this test. Stop what holds $host:$port and run it again."
 	exit 1
 fi
@@ -224,7 +224,7 @@ else
 	echo "skip: GET /reverse (no ruby starts with PATH alone, which is all the service passes on)"
 fi
 
-# file "hatches/motd.txt", as: :motd, read with file_text on each call. The fixture ends in a newline;
+# file "motd.txt", as: :motd, read with file_text on each call. The fixture ends in a newline;
 # the comparison ignores trailing newlines, so an editor that drops it does not fail the check.
 get "/motd"
 if [ "$status" = "200" ] && [ "$(cat "$body")" = "$(cat "$fixture")" ] && [ -n "$(cat "$body")" ]; then

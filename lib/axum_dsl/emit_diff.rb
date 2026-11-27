@@ -15,10 +15,17 @@ module AxumDsl
   module EmitDiff
     LONG = 160
     CONTEXT = 2
-    POSITION = /(\.rb):\d+/
+    POSITION = /(\.rb(?:st)?):\d+/
     # The index a statement is run by (`db_run(17, "name", ...)`) counts the statements in order, so one added or removed
     # renumbers the rest.
     STATEMENT_INDEX = /\bdb_run\(\d+,/
+    # The route handlers are numbered in route order (`route_7`), so sorting routes renumbers them.
+    ROUTE_FN = /\broute_\d+\b/
+    # Myers keeps one copy of its frontier per edit, so memory grows as D squared: 2000 edits is about 2 million
+    # entries, a crate-wide reorder of tens of thousands of lines would take gigabytes. Past this, a file is reported
+    # as changed without a diff.
+    MAX_EDITS = 2000
+    TooLarge = Class.new(StandardError)
     MAIN = "src/main.rs"
 
     module_function
@@ -62,7 +69,14 @@ module AxumDsl
         side = "after"
         after = compile(root, table)
       end
-      report(compare(before, after, split: !raw, mask: !raw), summary: summary, out: out)
+      why = []
+      moved = reorder_only(before, after, mask: !raw, why: why)
+      if moved
+        out.puts "emit-diff: reorder only (#{moved} unit#{"s" unless moved == 1} moved, 0 changed)"
+        return 0
+      end
+      result = compare(before, after, split: !raw, mask: !raw)
+      report(result, summary: summary, out: out, why: why)
     rescue CompileError => e
       err.puts "axum_dsl: emit-diff: the \"#{side}\" side does not compile:"
       err.puts e.message
@@ -72,18 +86,142 @@ module AxumDsl
       2
     end
 
-    def report(result, summary:, out:)
+    def report(result, summary:, out:, why: [])
       if result[:summary].empty?
         out.puts "emit-diff: the generated crate is identical#{" (#{masked_note(result[:masked])})" if result[:masked].positive?}"
         return 0
       end
       out.puts result[:summary]
+      out.puts why.map { |w| "  not reorder only: #{w}" } if result[:summary].any? { |l| l.include?("too large to diff") }
       out.puts masked_note(result[:masked]) if result[:masked].positive?
-      unless summary
+      unless summary || result[:diff].empty?
         out.puts
         out.puts result[:diff]
       end
       1
+    end
+
+    # The number of units that moved when the two crates differ only by the order of their source-map units, else nil.
+    # src/main.rs is cut into the map's units, each keyed by its `what` (kind and name) with its masked text; the
+    # units are compared as a set, and the text outside every unit is compared in order, as is every other file,
+    # except that a run of consecutive `.route(` lines is a set too (axum ignores the order of registration).
+    # A `.layer(...)` chain sits in that ordered text (or inside one unit), so reordering it is always a change.
+    # When it returns nil, a reason is appended to `why` (an array of lines), so a "changed" verdict can say what
+    # made the reorder-only reading fail.
+    def reorder_only(before, after, mask: true, why: [])
+      names = (before.keys | after.keys) - [CargoBuild::MAP, Manifest::NAME]
+      moved = 0
+      names.each do |name|
+        a = before[name]
+        b = after[name]
+        return refuse(why, "#{name} is only in the #{a ? "before" : "after"} crate") unless a && b
+
+        if name == MAIN
+          ua, ra = cut_units(before, mask)
+          ub, rb = cut_units(after, mask)
+          ua = ua.map { |what, text| [what, unordered_skips(text)] }
+          ub = ub.map { |what, text| [what, unordered_skips(text)] }
+          unless ua.sort == ub.sort
+            only_a = (ua - ub).map(&:first).first(10)
+            only_b = (ub - ua).map(&:first).first(10)
+            na = ua - ub
+            nb = ub - ua
+            same = na.find { |w, _| nb.any? { |v, _| v == w } }
+            why << "#{MAIN} units differ; only before: #{only_a.inspect}; only after: #{only_b.inspect}"
+            why << "#{same[0]}: #{first_difference(same[1].lines, nb.find { |v, _| v == same[0] }[1].lines)}" if same
+            return nil
+          end
+          ra, da = unordered_defaults(unordered_routes(ra))
+          rb, db = unordered_defaults(unordered_routes(rb))
+          unless ra == rb && da.sort == db.sort
+            return refuse(why, "#{MAIN} text outside the units differs; #{first_difference(ra, rb)}") unless ra == rb
+
+            return refuse(why, "#{MAIN} serde default fns differ: #{(da - db).size} only before, #{(db - da).size} only after")
+          end
+
+          moved += ua.each_index.count { |i| ua[i] != ub[i] }
+        else
+          la = text_of(a).lines.map { |l| mask ? masked(l) : l }
+          lb = text_of(b).lines.map { |l| mask ? masked(l) : l }
+          return refuse(why, "#{name} differs; #{first_difference(la, lb)}") unless la == lb
+        end
+      end
+      moved.positive? ? moved : nil
+    end
+
+    def refuse(why, reason)
+      why << reason
+      nil
+    end
+
+    # "first differing line N: before `..` / after `..`" for two arrays of lines, each cut to 160 characters.
+    def first_difference(a, b)
+      i = (0...[a.size, b.size].max).find { |j| a[j] != b[j] } || 0
+      cut = ->(l) { l.nil? ? "(none)" : l.chomp[0, 160].inspect }
+      "first differing line #{i}: before #{cut.call(a[i])} / after #{cut.call(b[i])}"
+    end
+
+    # [[[what, masked text]] of the map units in order, [masked lines] outside every unit] for src/main.rs.
+    def cut_units(files, mask)
+      lines = text_of(files[MAIN].to_s).lines.map { |l| mask ? masked(l) : l }
+      units = []
+      rest = []
+      cursor = 0
+      load_map(files).sort_by { |r| r["from"] }.each do |r|
+        from = r["from"] - 1
+        to = r["to"] - 1
+        next if from < cursor || to >= lines.size
+
+        rest.concat(lines[cursor...from])
+        units << [r["what"], lines[from..to].join]
+        cursor = to + 1
+      end
+      [units, rest.concat(lines[cursor..])]
+    end
+
+    # `lines` with each maximal run of `.route(` registrations sorted; every other line keeps its place.
+    # A `DB_STATEMENTS` entry (`    ("name", "file:N", DB_SQL_X, ..),`) is one per query, in query order, so sorting
+    # queries reorders them: a run of them is a set as well.
+    UNORDERED_LINE = /\A\s*(\.route\(|\("\w+", "[^"]*", DB_SQL_\w+,)/
+
+    def unordered_routes(lines)
+      lines.chunk_while { |a, b| a.match?(UNORDERED_LINE) && b.match?(UNORDERED_LINE) }
+           .flat_map { |run| run.first.match?(UNORDERED_LINE) ? run.sort : run }
+    end
+
+    DEFAULT_FN = /\Afn default_\w+\(\) -> .* \{\s*\z/
+
+    # [lines without the serde default fns, those fns as blocks]. A params struct is followed by one default fn
+    # (`<blank>`, `fn default_x_y() -> T {`, a value line, `}`) per defaulted field, and the structs follow route
+    # order, so sorting routes moves the fns with them: they are compared as a set. So is each
+    # `impl AxumDslFormExtras for X {` .. `}` block (the same order, one per form struct with upload or list fields).
+    def unordered_defaults(lines)
+      rest = []
+      blocks = []
+      i = 0
+      while i < lines.size
+        if lines[i].strip.empty? && lines[i + 1]&.match?(DEFAULT_FN) && lines[i + 3]&.strip == "}"
+          blocks << lines[i, 4].join
+          i += 4
+        elsif lines[i].start_with?("impl AxumDslFormExtras for ") && (stop = (i...lines.size).find { |j| lines[j].chomp == "}" })
+          blocks << lines[i..stop].join
+          i = stop + 1
+        else
+          rest << lines[i]
+          i += 1
+        end
+      end
+      [rest, blocks]
+    end
+
+    # The conditions a filter's skip function joins with `||` come in route order, so sorting routes reorders them;
+    # a run of them is a set (the conditions have no side effects). `text` with each such run sorted and its
+    # leading `|| ` dropped.
+    SKIP_CONDITION = /\A\s*(\|\| )?\*method == ::axum::http::Method::\w+ && axum_dsl_skip_match\(/
+
+    def unordered_skips(text)
+      text.lines.chunk_while { |a, b| a.match?(SKIP_CONDITION) && b.match?(SKIP_CONDITION) }
+          .flat_map { |run| run.first.match?(SKIP_CONDITION) ? run.map { |l| l.lstrip.delete_prefix("|| ") }.sort : run }.join
     end
 
     def masked_note(count) = "#{count} line#{'s' unless count == 1} differ only in a DSL line number"
@@ -99,7 +237,12 @@ module AxumDsl
         b = after[name]
         next if a && b && text_of(a) == text_of(b)
 
-        rows, masked = file_rows(a ? text_of(a) : "", b ? text_of(b) : "", split, mask)
+        begin
+          rows, masked = file_rows(a ? text_of(a) : "", b ? text_of(b) : "", split, mask)
+        rescue TooLarge
+          result[:summary] << "changed: #{MAX_EDITS}+ lines differ in #{name} (too large to diff)"
+          next
+        end
         result[:masked] += masked
         next if rows.all? { |r| r[0] == :eq }
 
@@ -146,7 +289,7 @@ module AxumDsl
     end
 
     # A line with its DSL positions and its statement index replaced, for comparing.
-    def masked(line) = line.gsub(POSITION, '\1:N').gsub(STATEMENT_INDEX, "db_run(N,")
+    def masked(line) = line.gsub(POSITION, '\1:N').gsub(STATEMENT_INDEX, "db_run(N,").gsub(ROUTE_FN, "route_N")
 
     def pieces(text, split)
       out = []
@@ -232,6 +375,8 @@ module AxumDsl
       v = { 1 => 0 }
       trace = []
       (0..n + m).each do |d|
+        raise TooLarge if d > MAX_EDITS
+
         trace << v.dup
         done = false
         (-d..d).step(2) do |k|

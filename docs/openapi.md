@@ -79,6 +79,6 @@ declares no security schemes.
 
 ## Example
 
-`examples/validate.axum.rb` declares `openapi "/openapi.json"`. `test/e2e_validate.sh` fetches it, parses it as
+`examples/validate/config/application.rbst` declares `openapi "/openapi.json"`. `test/e2e_validate.sh` fetches it, parses it as
 JSON and checks the paths, `age`'s `minimum`/`maximum`, a route description, the form request body and the `400`
 and `422` responses; `test/test_openapi.rb` covers every row of the table above without cargo.

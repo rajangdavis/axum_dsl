@@ -1,0 +1,4 @@
+server "tree", version: "0.1.0"
+database :sqlite, path: "tree.sqlite3"
+
+# Paths here resolve against the app root, the folder above config/. The models and controllers are autoloaded.

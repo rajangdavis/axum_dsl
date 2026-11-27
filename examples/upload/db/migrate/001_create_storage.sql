@@ -1,4 +1,4 @@
--- Active Storage's tables as Rails writes them (db/schema.rb of a Rails 8 app), the two this service uses.
+-- Active Storage's tables as Rails writes them (db/schema.rbst of a Rails 8 app), the two this service uses.
 CREATE TABLE IF NOT EXISTS "active_storage_blobs" (
   "id" integer PRIMARY KEY AUTOINCREMENT NOT NULL,
   "byte_size" bigint NOT NULL,

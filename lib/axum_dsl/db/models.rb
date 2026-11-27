@@ -25,7 +25,7 @@ module AxumDsl
     # no `model` owns the target table.
     class Models
       # The relation operations a scope may not be named after, because it would hide the operation.
-      OPERATIONS = %w[where joins left_joins select order limit first all pick count exists insert update update_all touch delete destroy where_not where_exists where_not_exists or last offset distinct insert_from].freeze
+      OPERATIONS = %w[where joins left_joins select order limit first all pick count exists insert update update_all touch touch_all delete delete_all destroy where_exists where_not_exists or last offset distinct insert_from].freeze
 
       # A declaration that does not resolve. `word` is the misspelt name and `from` the valid ones, for a "did you
       # mean" hint.
@@ -75,12 +75,22 @@ module AxumDsl
 
       def model?(name) = @models.key?(name.to_s)
 
+      # The parent a model inherits its table from (`inherits_from:`), or nil.
+      def parent(model) = @models[model.to_s]&.fetch("inherits_from", nil)
+
+      # The models of one single-table-inheritance family (the parent, then its children) a model belongs to, or nil when it has no child.
+      def family(model)
+        root = parent(model) || model.to_s
+        children = @models.values.select { |m| m["inherits_from"] == root }.map { |m| m["name"] }
+        children.empty? ? nil : [root, *children]
+      end
+
       # The table a model owns, or nil when it names none or is not declared.
       def table(model) = @models[model.to_s]&.fetch("table")
 
       # The name of the one model that owns a table, or nil when none or several do (models of one table: STI).
       def model_for_table(table)
-        owners = @models.values.select { |m| m["table"] == table.to_s }
+        owners = @models.values.select { |m| m["table"] == table.to_s && !m["inherits_from"] }
         owners.size == 1 ? owners.first["name"] : nil
       end
 
@@ -99,18 +109,35 @@ module AxumDsl
 
       # One scope as `{ name:, params: [names], body: the lambda's body node, line: }`, or nil.
       def scope(model, name)
-        s = @models[model.to_s]&.fetch("scopes")&.find { |x| x["name"] == name.to_s } or return nil
+        s = @models[model.to_s]&.fetch("scopes")&.find { |x| x["name"] == name.to_s }
+        return (p = parent(model)) ? scope(p, name) : nil unless s # a child answers its parent's scopes too
         { name: s["name"], params: s["params"], body: s["body"], line: s["line"] }
       end
 
       # The names of the model's scopes, in declaration order.
-      def scope_names(model) = (@models[model.to_s]&.fetch("scopes") || []).map { |s| s["name"] }
+      def scope_names(model) = ((@models[model.to_s]&.fetch("scopes") || []).map { |s| s["name"] } | (parent(model) ? scope_names(parent(model)) : []))
 
       # One `has_one_attached` of the model as `{ "name", "from", "at" }`, or nil.
       def attached(model, name) = @models[model.to_s]&.fetch("attached", nil)&.find { |a| a["name"] == name.to_s }
 
       # The names of the model's `has_one_attached`s.
       def attached_names(model) = (@models[model.to_s]&.fetch("attached", nil) || []).map { |a| a["name"] }
+
+      # The values of one `enum` of the model as { "value name" => integer }, or nil: `enum :role, %i[member bot]` is { "member" => 0, "bot" => 1 }.
+      def enum(model, column) = @models[model.to_s]&.fetch("enums", nil)&.find { |e| e["name"] == column.to_s }&.fetch("values")
+
+      # The column names of the model's `enum`s.
+      def enum_prefix(model, column) = @models[model.to_s]&.fetch("enums", nil)&.find { |e| e["name"] == column.to_s }&.fetch("prefix", nil)
+      def enums(model) = (@models[model.to_s]&.fetch("enums", nil) || []).map { |e| e["name"] }
+
+      # The `belongs_to ..., default: -> { current(:name) }` of the model: { foreign key column => current name }.
+      def current_defaults(model) = associations(model).select { |a| a[:default_current] }.to_h { |a| [a[:foreign_key], a[:default_current]] }
+
+      # The model's `before_create` assignments (its parent's first), as [{ "column", "op", "value", "node" }].
+      def before_create(model) = (parent(model) ? before_create(parent(model)) : []) + (@models[model.to_s]&.fetch("before_create", nil) || [])
+
+      # The model's `has_secure_password` as `{ "attribute", "validations" }` (the digest column is `<attribute>_digest`), or nil.
+      def secure_password(model) = @models[model.to_s]&.fetch("secure_password", nil)
 
       # A named expression as `{ name:, type:, sql:, of: }` (`of` is the table placeholder's name, or nil; `model:` or `concern:` name the
       # owner of one declared in a `model` or a `concern`), or nil. A relation of a model finds, in this order: the model's own expr, an
@@ -212,6 +239,7 @@ module AxumDsl
       def build(decl, target_table:, target_model:, foreign_key: nil, owner_key: nil, discriminator: nil, source: nil)
         { name: decl["name"], kind: decl["kind"].to_sym, target_table: target_table, target_model: target_model,
           foreign_key: foreign_key, owner_key: owner_key, discriminator: discriminator, through: decl["through"], source: source,
+          **(decl["default_current"] ? { default_current: decl["default_current"] } : {}),
           dependent: decl["dependent"]&.to_sym, conditions: decl["conditions"], **(decl["derived"] ? { derived: decl["derived"] } : {}) }
       end
 

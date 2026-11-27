@@ -97,7 +97,66 @@ module AxumDsl
     # where, and how to fix it. Only the operations a server actually uses are emitted (one small
     # function per operation and type), so generated code has no unused items and rustc's
     # dead-code warning stays a real check on this generator.
+    # The error type of every body that can fail: a handler, a filter, a helper, a current, a cable callback, a
+    # `later` block and every database call. Display is the text the error always had, so a response or a log line
+    # carries the same bytes as before. Only what the generated crate uses is emitted (app_error_used?); the variants
+    # nothing builds yet are the shape `rescue` will match on, hence the allow.
+    APP_ERROR = <<~'RS'
+      #[derive(Debug)]
+      #[allow(dead_code)]
+      enum AppError {
+          RecordNotFound { query: &'static str },
+          RecordNotUnique(String),
+          InvalidSignature,
+          RecordInvalid(String),
+          KeyError(String),
+          Runtime(String),
+          Other(String),
+      }
+
+      impl std::fmt::Display for AppError {
+          fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+              match self {
+                  AppError::RecordNotFound { query } => write!(f, "query `{query}`: no record found"),
+                  AppError::InvalidSignature => f.write_str("invalid signature"),
+                  AppError::RecordNotUnique(m) | AppError::RecordInvalid(m) | AppError::KeyError(m) | AppError::Runtime(m) | AppError::Other(m) => f.write_str(m),
+              }
+          }
+      }
+
+      impl From<String> for AppError {
+          fn from(message: String) -> Self {
+              AppError::Other(message)
+          }
+      }
+
+      impl From<AppError> for String {
+          fn from(error: AppError) -> Self {
+              error.to_string()
+          }
+      }
+    RS
+
+    # `e.class.name` in a rescue clause: the Rails class of the error. Written only for a crate whose clause reads it.
+    APP_ERROR_CLASS_NAME = <<~'RS'
+      #[allow(dead_code)]
+      impl AppError {
+          fn class_name(&self) -> &'static str {
+              match self {
+                  AppError::RecordNotFound { .. } => "ActiveRecord::RecordNotFound",
+                  AppError::RecordNotUnique(_) => "ActiveRecord::RecordNotUnique",
+                  AppError::InvalidSignature => "ActiveSupport::MessageVerifier::InvalidSignature",
+                  AppError::RecordInvalid(_) => "ActiveRecord::RecordInvalid",
+                  AppError::KeyError(_) => "KeyError",
+                  AppError::Runtime(_) => "RuntimeError",
+                  AppError::Other(_) => "StandardError",
+              }
+          }
+      }
+    RS
+
     ARITH_ERROR = <<~'RS'
+
       fn arith_error(op: &str, a: impl std::fmt::Display, b: impl std::fmt::Display, b_is_zero: bool, ty: &str, min: i128, max: i128, at: &str) -> String {
           if b_is_zero && (op == "/" || op == "%") {
               format!("error: division by zero at {at}: {a} {op} 0. Fix: check that the divisor is not zero before dividing, or reject that input.")
@@ -365,6 +424,29 @@ module AxumDsl
       }
     RS
 
+    # `set :profile, true`: the outermost layer opens the root span of every request (`request`, with the method, the
+    # path and, once known, the status) and numbers it, so the span events of one request can be put back together.
+    # Every phase span below it (route, db.query, db.wait, sql, db.tx, view, view.partial, cable.broadcast) is its
+    # descendant; the time `request` has that none of them accounts for is the middleware, the filters and the
+    # extractors. Emitted only with the setting (target `profile`, which the subscriber main installs shows).
+    PROFILE_REQUEST = <<~'RS'
+      static AXUM_DSL_PROFILE_REQ: ::std::sync::atomic::AtomicU64 = ::std::sync::atomic::AtomicU64::new(1);
+
+      async fn axum_dsl_profile_request(request: ::axum::extract::Request, next: ::axum::middleware::Next) -> ::axum::response::Response {
+          let span = ::tracing::info_span!(
+              target: "profile",
+              "request",
+              req = AXUM_DSL_PROFILE_REQ.fetch_add(1, ::std::sync::atomic::Ordering::Relaxed),
+              method = %request.method(),
+              path = %request.uri().path(),
+              status = ::tracing::field::Empty,
+          );
+          let response = ::tracing::Instrument::instrument(next.run(request), span.clone()).await;
+          span.record("status", response.status().as_u16());
+          response
+      }
+    RS
+
     # The allocator of every emitted crate, copied in shape from the hand-written Campfire server
     # (once-campfire-rust/crates/campfire/src/main.rs): jemalloc, and on Linux `thp:never` in its options plus
     # prctl(PR_SET_THP_DISABLE) at the top of main, so an idle server does not back every thread stack and
@@ -428,7 +510,7 @@ module AxumDsl
     def files(ir, src)
       CompositeTypes::Opaque.reset(ir["opaque_types"].to_a) # Emit holds no state: the types a binding owns come from the IR
       main, map = main_rs(ir, src)
-      files = { "Cargo.toml" => cargo(ir), "src/main.rs" => main, CargoBuild::MAP => "#{JSON.pretty_generate(map)}\n" }
+      files = { "Cargo.toml" => cargo(ir), R2rCore::Toolchain::FILE => R2rCore::Toolchain::TEXT, "src/main.rs" => main, CargoBuild::MAP => "#{JSON.pretty_generate(map)}\n" }
       ir["modules"].to_a.each { |m| files["src/#{m['name']}.rs"] = m["source"] }
       # A declared asset (a `static` directory or a `serve_file` file) is written at the path it was declared
       # with, so a running service finds it beside the crate Cargo.toml: its working directory is the crate
@@ -553,11 +635,15 @@ module AxumDsl
     # tracing and install a subscriber (see subscriber_lines); a service with neither emits neither, so
     # it is byte-for-byte what it was before logging existed. `set :log` without `:trace` still installs
     # the subscriber, so the tracing events of a rust_file or rust_item reach the output.
-    def logging?(ir) = layer?(ir, "trace") || !ir["log"].nil?
+    def logging?(ir) = layer?(ir, "trace") || !ir["log"].nil? || profile?(ir)
+
+    # `set :profile, true` (or AXUM_DSL_PROFILE=1 when the file is read): a span per phase of every request, written
+    # to the subscriber as JSON lines when each closes (Profile). Without it nothing below is emitted.
+    def profile?(ir) = ir["profile"] == true
 
     # The subscriber's format: `set :log, :json` is JSON lines (tracing-subscriber's `json` feature),
-    # anything else is the default text.
-    def log_json?(ir) = ir["log"] == "json"
+    # anything else is the default text. A profile is always JSON lines: tools/profile_summary.rb reads them.
+    def log_json?(ir) = ir["log"] == "json" || profile?(ir)
 
     def tracing_deps(ir)
       return "" unless logging?(ir)
@@ -574,9 +660,12 @@ module AxumDsl
       [
         "    tracing_subscriber::fmt()",
         *(log_json?(ir) ? ["        .json()"] : ["        .with_ansi(false)"]),
+        # a span's close event carries its time.busy and time.idle: the profile's one measurement
+        *(profile?(ir) ? ["        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)"] : []),
         "        .with_env_filter(",
         "            tracing_subscriber::EnvFilter::try_from_default_env()",
-        "                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(\"info\")),",
+        # a profile with no other logging shows only its own spans (target `profile`), not tower-http's request lines
+        "                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(\"#{profile?(ir) && ir["log"].nil? && !layer?(ir, "trace") ? "profile=info" : "info"}\")),",
         "        )",
         "        .init();"
       ]
@@ -910,7 +999,7 @@ module AxumDsl
     end
 
     # A helper is a plain function over owned values. If its body can fail (raise, return, checked
-    # arithmetic, to_i, a helper that can fail) it returns Result<T, String> and callers use `?`.
+    # arithmetic, to_i, a helper that can fail) it returns Result<T, AppError> and callers use `?`.
     def helper_fn(h)
       params = (h["args"].map { |n, t| [n, t] } + h["kw"].to_a.map { |k| [k["name"], k["type"]] })
                .map { |n, t| "#{n}: #{rust_type(t)}" }.join(", ")
@@ -920,7 +1009,7 @@ module AxumDsl
 
       locals = body["locals"].map { |l| "    #{l}" }
       if body["fallible"]
-        ["fn helper_#{h['name']}(#{params}) -> Result<#{ret}, String> {", *locals, "    Ok(#{body['expr']})", "}"]
+        ["fn helper_#{h['name']}(#{params}) -> Result<#{ret}, AppError> {", *locals, "    Ok(#{body['expr']})", "}"]
       else
         ["fn helper_#{h['name']}(#{params}) -> #{ret} {", *locals, "    #{body['expr']}", "}"]
       end
@@ -929,7 +1018,7 @@ module AxumDsl
     # An async helper's body runs in the async closure `closure_wrap` builds, so `raise`/`return` keep
     # their meaning and the caller awaits: `async fn helper_x(..) -> T { (async || -> T { .. })().await }`.
     def async_helper_fn(h, params, ret, body)
-      ok = body["fallible"] ? "Result<#{ret}, String>" : ret
+      ok = body["fallible"] ? "Result<#{ret}, AppError>" : ret
       open, call = closure_wrap(body)
       locals = body["locals"].map { |l| "        #{l}" }
       tail = body["fallible"] ? "        Ok(#{body['expr']})" : "        #{body['expr']}"
@@ -1026,12 +1115,12 @@ module AxumDsl
       return b["locals"] + [b["expr"]] unless b["fallible"]
 
       open, call = closure_wrap(b)
-      ["match #{open}Result<String, String> {",
+      ["match #{open}Result<String, AppError> {",
        *b["locals"].map { |l| "    #{l}" },
        "    Ok(#{b['expr']})",
        "#{call} {",
        "    Ok(s) => s,",
-       "    Err(e) => e,",
+       "    Err(e) => e.to_string(),",
        "}"]
     end
 
@@ -1559,6 +1648,7 @@ module AxumDsl
        "",
        "/// The service's router, as main serves it.",
        "fn axum_dsl_app() -> axum::Router {",
+       *(ResponseCache.used?(ir) ? ["    use ::axum::handler::Handler as _;"] : []),
        "    let router = #{chain.join("\n        ")}",
        *wrap,
        "    router",
@@ -1707,8 +1797,18 @@ module AxumDsl
         end
         o << ""
       end
+      if app_error_used?(ir, plan)
+        o << "// the error type of a body that can fail: written by the compiler"
+        o.concat(APP_ERROR.lines.map(&:chomp))
+        o << ""
+        if ir["app_error_class_name"]
+          o.concat(APP_ERROR_CLASS_NAME.lines.map(&:chomp))
+          o << ""
+        end
+      end
       ir["items"].to_a.each do |code|
         o << "// injected Rust (rust_item): written by hand, not generated"
+
         o.concat(code.lines.map(&:chomp))
         o << ""
       end
@@ -1789,8 +1889,9 @@ module AxumDsl
       o.concat([*rate_limit_runtime(ir), ""]) if layer?(ir, "rate_limit")
       if Sessions.currents?(ir)
         o.concat(Sessions.currents_lines(ir))
+        cacheable = Sessions.cacheable_currents(ir)
         ir["currents"].each do |c|
-          mapped(o, ranges, c, "current `#{c["name"]}`") { o.concat(Sessions.current_fn(c)) }
+          mapped(o, ranges, c, "current `#{c["name"]}`") { o.concat(Sessions.current_fn(c, cache_mask: cacheable[c["name"]])) }
           o << ""
         end
       end
@@ -1815,7 +1916,7 @@ module AxumDsl
       end
       plan["routes"].each_with_index do |entry, i|
         mapped(o, ranges, entry["route"], "route `#{entry['route']['method']} #{entry['route']['path']}`") do
-          o.concat(route_fn(entry, "route_#{i + 1}"))
+          o.concat(route_fn(entry, "route_#{i + 1}", profile: (profile_at(entry["route"], src) if profile?(ir))))
         end
         o << ""
       end
@@ -1825,6 +1926,11 @@ module AxumDsl
       end
       if ir["not_found"]
         mapped(o, ranges, ir["not_found"], "not_found filter") { o.concat(not_found_fn(ir["not_found"])) }
+        o << ""
+      end
+      if profile?(ir)
+        o << "// The root span of every request, for `set :profile, true`: written by the compiler"
+        o.concat(PROFILE_REQUEST.lines.map(&:chomp))
         o << ""
       end
       if forwarded?(ir)
@@ -1844,6 +1950,13 @@ module AxumDsl
       ["#{o.join("\n")}\n", source_map(o, ranges, src)]
     end
 
+    # Whether the crate needs AppError: a body that can fail, or a database call (which fails with one).
+    def app_error_used?(ir, plan)
+      error_needed?(ir, plan) || !!ir["database"] || Cable.used?(ir) || Sessions.currents?(ir) ||
+        ir["user_helpers"].to_a.any? { |h| h["body"]["fallible"] } ||
+        ir["binding_fns"].to_a.any? { |b| b["body"] && b["body"]["fallible"] }
+    end
+
     # Whether anything the emitted code runs can fail: a fallible body is what needs error_response, so
     # a service made only of bodies that cannot fail writes none of it (and would warn about it if it did).
     def error_needed?(ir, plan)
@@ -1860,7 +1973,7 @@ module AxumDsl
       err = ir["error"]
       lines = []
       if err.nil? || err["fallible"]
-        lines.concat(["fn internal_error(message: &str) -> ::axum::response::Response {",
+        lines.concat(["fn internal_error(message: &AppError) -> ::axum::response::Response {",
                       "    let mut response = #{Body::INTO}(message.to_string());",
                       "    *response.status_mut() = ::axum::http::StatusCode::INTERNAL_SERVER_ERROR;",
                       "    response",
@@ -1868,16 +1981,16 @@ module AxumDsl
                       ""])
       end
       if err && !err["fallible"]
-        lines.concat(["fn error_response(message: &str) -> ::axum::response::Response {",
+        lines.concat(["fn error_response(message: &AppError) -> ::axum::response::Response {",
                       "    let _ = message;",
                       *err["locals"].map { |l| "    #{l}" },
                       "    #{response_expr(err)}",
                       "}"])
       elsif err
         open, call = closure_wrap(err)
-        lines.concat(["fn error_response(message: &str) -> ::axum::response::Response {",
+        lines.concat(["fn error_response(message: &AppError) -> ::axum::response::Response {",
                       "    let _ = message;",
-                      "    match #{open}Result<::axum::response::Response, String> {",
+                      "    match #{open}Result<::axum::response::Response, AppError> {",
                       *err["locals"].map { |l| "        #{l}" },
                       "        Ok(#{response_expr(err)})",
                       "    #{call} {",
@@ -1886,7 +1999,7 @@ module AxumDsl
                       "    }",
                       "}"])
       else
-        lines.concat(["fn error_response(message: &str) -> ::axum::response::Response {",
+        lines.concat(["fn error_response(message: &AppError) -> ::axum::response::Response {",
                       "    internal_error(message)",
                       "}"])
       end
@@ -1970,6 +2083,24 @@ module AxumDsl
       end
     end
 
+    # The arms a route's `rescue_from` handlers make in the match on its closure's result, before the generic error one: each
+    # answers the kinds it names with the handler's response (a handler is a response body, so the route's own status, headers
+    # and cookies are not applied, as for any early return). A RecordNotFound nothing answers gets Rails' default: the app's
+    # `not_found` body, else a plain 404.
+    def rescue_from_arms(b)
+      b["rescue_from"].to_a.map do |f|
+        pattern = f["kinds"].map { |k| Body::Rescue::PATTERNS.fetch(Body::RAISE_KINDS.key(k)) }.join(" | ")
+        if f["default"]
+          plain = "{ let mut response = #{Body::INTO}(\"\"); *response.status_mut() = ::axum::http::StatusCode::NOT_FOUND; response }"
+          "    Err(#{pattern}) => #{f['not_found'] ? 'not_found().await' : plain},"
+        else
+          handler = f["handler"]
+          cookies = handler["cookies"] ? ["let mut __cookies: Vec<String> = Vec::new();"] : []
+          "    Err(#{pattern}) => { #{(cookies + handler['locals'] + [response_expr(handler)]).join(' ')} },"
+        end
+      end
+    end
+
     # Lines that bind `var` to the body's response. A body that can fail runs in a closure, so `?` (a
     # checked operation, to_i, a file read) has a Result to leave and the failure reaches error_response.
     # `mutable` binds `var` with `mut`, for the one caller that still has to change the response after
@@ -1979,11 +2110,12 @@ module AxumDsl
       return b["locals"] + ["#{binding}#{response_expr(b)};"] unless b["fallible"]
 
       open, call = closure_wrap(b)
-      ["#{binding}match #{open}Result<::axum::response::Response, String> {",
+      ["#{binding}match #{open}Result<::axum::response::Response, AppError> {",
        *b["locals"].map { |l| "    #{l}" },
        "    Ok(#{response_expr(b)})",
        "#{call} {",
        b["cookies"] ? "    Ok(mut response) => { axum_dsl_apply_cookies(&mut response, &__cookies); response }" : "    Ok(response) => response,",
+       *rescue_from_arms(b),
        "    Err(message) => error_response(&message),",
        "};"]
     end
@@ -1996,25 +2128,22 @@ module AxumDsl
     # read errors[:field]: the check's messages are bound before the destructuring instead, and the body
     # decides what to answer with. response_expr applies the 400 the check's violations always answered
     # with, unless that body set a status of its own.
-    def route_fn(entry, name)
+    def route_fn(entry, name, profile: nil)
       parts = entry["parts"]
       lines = []
       body = entry["route"]["body"]
-      cached = entry["route"]["cache"]
       request = request_extractors(body)
-      request += ResponseCache.extractors if cached
       lines << "#[allow(unused_variables)]" unless parts.empty?
       # `request_body` reads the whole body: axum's Bytes, which consumes it, so it is the last extractor (the reader
       # refused a route that also has a JSON or form params group).
       raw_body = body["request"].to_a.include?("body") ? ["__body: ::axum::body::Bytes"] : []
       lines << "async fn #{name}(#{(request + parts.map { |p| extractor_param(p) } + raw_body).join(', ')}) -> ::axum::response::Response {"
+      body_from = lines.size
       # What the body read of the request (body.rb: need): the peer address becomes the Option the body's code reads,
       # and a body that sets cookies keeps their Set-Cookie lines until the response is built (response_expr).
       lines << "    let __peer = Some(__connect);" if body["request"].to_a.include?("peer")
       lines << "    let __locale = axum_dsl_locale(__raw_query.as_deref());" if body["request"].to_a.include?("locale")
       lines << "    let mut __cookies: Vec<String> = Vec::new();" if body["cookies"]
-      # A cached route answers a hit here, after the filters, before anything of its body runs (ResponseCache).
-      lines.concat(ResponseCache.lookup_lines(entry["route"]["path"])) if cached
       # A route whose body reads errors[:field] takes the check's messages into the body instead of the
       # 400 below; a route of any other kind writes exactly what it always wrote. The map is built before
       # the destructuring, which moves the struct the checks read.
@@ -2031,9 +2160,26 @@ module AxumDsl
         lines << "    let #{p['struct']} { #{p['fields'].map { |f| f['name'] }.join(', ')} } = #{p['binding']};"
       end
       lines.concat(assign_response(entry["route"]["body"], "response").map { |l| "    #{l}" })
-      lines << (cached ? ResponseCache.admit_line : "    response")
+      lines << "    response"
+      if profile
+        # `set :profile, true`: the handler runs inside a `route` span named by the DSL route and the DSL line of it.
+        inner = lines.slice!(body_from..)
+        route = AxumDsl.rstr("#{entry['route']['method'].upcase} #{entry['route']['path']}")
+        lines << "    let __span = ::tracing::info_span!(target: \"profile\", \"route\", route = #{route}, at = #{AxumDsl.rstr(profile)});"
+        lines << "    ::tracing::Instrument::instrument(async move {"
+        lines.concat(inner)
+        lines << "    }, __span).await"
+      end
       lines << "}"
       lines
+    end
+
+    # Where a declaration is in the DSL, as `file:line` relative to the main file's folder (a fragment names its own file),
+    # which is what a profile's `at` field says.
+    def profile_at(decl, src)
+      file = decl["file"] ? File.expand_path(decl["file"]) : File.expand_path(src)
+      rel = file.delete_prefix("#{File.dirname(File.expand_path(src))}/")
+      "#{rel}:#{decl["line"]}"
     end
 
     # The check's messages, bound in the handler where the body reads them as errors[:field]. The match's
@@ -2065,7 +2211,7 @@ module AxumDsl
       out << "::axum::extract::ConnectInfo(__connect): ::axum::extract::ConnectInfo<::std::net::SocketAddr>" if want.include?("peer")
       out << "::axum::Extension(__currents): ::axum::Extension<::std::sync::Arc<AxumDslCurrents>>" if want.include?("currents")
       out << "::axum::Extension(__csrf): ::axum::Extension<AxumDslCsrfToken>" if want.include?("csrf")
-      out << "::axum::extract::RawQuery(__raw_query): ::axum::extract::RawQuery" if want.include?("locale")
+      out << "::axum::extract::RawQuery(__raw_query): ::axum::extract::RawQuery" if want.include?("locale") || want.include?("raw_query")
       out
     end
 
@@ -2113,29 +2259,71 @@ module AxumDsl
         lines << "        return next.run(request).await;"
         lines << "    }"
       end
-      # What the body read of the request, taken before the request goes on to `next.run` (body.rb: need). The
-      # headers are copied, so the request can still be moved into the next handler.
+      # What the body read of the request, taken before the request goes on to `next.run` (body.rb: need).
+      # When the filter does not spawn `later` or reference locals in post-response headers, borrow `&request`
+      # inside a pre-`next.run` scope so filters never clone HeaderMap, path, query or Method on every request.
       want = b["request"].to_a
-      lines << "    let __headers = request.headers().clone();" if want.include?("headers")
-      lines << "    let __path = request.uri().path().to_string();" if want.include?("path")
-      lines << "    let __query = request.uri().query().unwrap_or(\"\").to_string();" if want.include?("query")
-      lines << "    let __method = request.method().clone();" if want.include?("method")
-      lines << "    let __peer = request.extensions().get::<::axum::extract::ConnectInfo<::std::net::SocketAddr>>().map(|__c| __c.0);" if want.include?("peer")
-      lines << "    let __currents = request.extensions().get::<::std::sync::Arc<AxumDslCurrents>>().cloned().unwrap_or_default();" if want.include?("currents")
-      lines << "    let __csrf = request.extensions().get::<AxumDslCsrfToken>().cloned().unwrap_or_default();" if want.include?("csrf")
-      lines << "    let __locale = axum_dsl_locale(request.uri().query());" if want.include?("locale")
+      spawns = b["locals"].any? { |l| l.include?("::tokio::spawn") } || b["expr"].to_s.include?("::tokio::spawn")
+      borrows = b["type"] != "response" && b["headers"].to_a.empty? && !spawns && (want & %w[headers path query raw_query method]).any?
+      req_binds = lambda do |borrow, indent|
+        out = []
+        if borrow
+          out << "#{indent}let __headers = &__parts.headers;" if want.include?("headers")
+          out << "#{indent}let __path = __parts.uri.path();" if want.include?("path")
+          out << "#{indent}let __query = __parts.uri.query().unwrap_or(\"\");" if want.include?("query")
+          out << "#{indent}let __raw_query = __parts.uri.query();" if want.include?("raw_query")
+          out << "#{indent}let __method = &__parts.method;" if want.include?("method")
+          out << "#{indent}let __peer = __parts.extensions.get::<::axum::extract::ConnectInfo<::std::net::SocketAddr>>().map(|__c| __c.0);" if want.include?("peer")
+          out << "#{indent}let __currents = __parts.extensions.get::<::std::sync::Arc<AxumDslCurrents>>().cloned().unwrap_or_default();" if want.include?("currents")
+          out << "#{indent}let __csrf = __parts.extensions.get::<AxumDslCsrfToken>().cloned().unwrap_or_default();" if want.include?("csrf")
+          out << "#{indent}let __locale = axum_dsl_locale(__parts.uri.query());" if want.include?("locale")
+        else
+          out << "#{indent}let __headers = request.headers().clone();" if want.include?("headers")
+          out << "#{indent}let __path = request.uri().path().to_string();" if want.include?("path")
+          out << "#{indent}let __query = request.uri().query().unwrap_or(\"\").to_string();" if want.include?("query")
+          out << "#{indent}let __raw_query = request.uri().query().map(str::to_string);" if want.include?("raw_query")
+          out << "#{indent}let __method = request.method().clone();" if want.include?("method")
+          out << "#{indent}let __peer = request.extensions().get::<::axum::extract::ConnectInfo<::std::net::SocketAddr>>().map(|__c| __c.0);" if want.include?("peer")
+          out << "#{indent}let __currents = request.extensions().get::<::std::sync::Arc<AxumDslCurrents>>().cloned().unwrap_or_default();" if want.include?("currents")
+          out << "#{indent}let __csrf = request.extensions().get::<AxumDslCsrfToken>().cloned().unwrap_or_default();" if want.include?("csrf")
+          out << "#{indent}let __locale = axum_dsl_locale(request.uri().query());" if want.include?("locale")
+        end
+        out
+      end
       if b["type"] == "response"
+        lines.concat(req_binds.call(false, "    "))
         # The body answers the request itself; a content type below still has to change the response.
         lines.concat(assign_response(b, "response", mutable: !b["content_type"].nil?).map { |l| "    #{l}" })
       else
         # The filter passes the request on: `mut` only when the content type, the status or the headers below set it.
         changes = b["content_type"] || b["status"] || !b["headers"].to_a.empty?
-        if b["fallible"]
-          # A guard (`return Ok(redirect(...))`) answers the request itself; the tail runs the next handler.
-          # Both are a Response, so the closure yields one and a plain final value is still dropped.
-          # The tail awaits `next.run`, so the closure is async even when the body itself does not await.
+        if borrows && b["fallible"]
+          # Split into `(__parts, __body)` so `__parts` (which is `Send + Sync`) can be borrowed across `.await`
+          # without cloning `HeaderMap`/path/query/Method, then reassembled with zero allocations for `next.run`.
+          lines << "    let (__parts, __body) = request.into_parts();"
+          lines << "    let #{changes ? 'mut ' : ''}response = match (async || -> Result<::axum::response::Response, AppError> {"
+          lines << "        {"
+          lines.concat(req_binds.call(true, "            "))
+          lines.concat(b["locals"].map { |l| "            #{l}" })
+          lines << "            let _ = #{b['expr']};"
+          lines << "        }"
+          lines << "        Ok(next.run(::axum::http::Request::from_parts(__parts, __body)).await)"
+          lines << "    })().await {"
+          lines << "        Ok(response) => response,"
+          lines << "        Err(message) => return error_response(&message),"
+          lines << "    };"
+        elsif borrows
+          lines << "    let (__parts, __body) = request.into_parts();"
+          lines << "    {"
+          lines.concat(req_binds.call(true, "        "))
+          lines.concat(b["locals"].map { |l| "        #{l}" })
+          lines << "        let _ = #{b['expr']};"
+          lines << "    }"
+          lines << "    let #{changes ? 'mut ' : ''}response = next.run(::axum::http::Request::from_parts(__parts, __body)).await;"
+        elsif b["fallible"]
+          lines.concat(req_binds.call(false, "    "))
           open, call = ["(async || -> ", "})().await"]
-          lines << "    let #{changes ? 'mut ' : ''}response = match #{open}Result<::axum::response::Response, String> {"
+          lines << "    let #{changes ? 'mut ' : ''}response = match #{open}Result<::axum::response::Response, AppError> {"
           lines.concat(b["locals"].map { |l| "        #{l}" })
           lines << "        let _ = #{b['expr']};"
           lines << "        Ok(next.run(request).await)"
@@ -2144,6 +2332,7 @@ module AxumDsl
           lines << "        Err(message) => return error_response(&message),"
           lines << "    };"
         else
+          lines.concat(req_binds.call(false, "    "))
           lines.concat(b["locals"].map { |l| "    #{l}" })
           lines << "    let _ = #{b['expr']};"
           lines << "    let #{changes ? 'mut ' : ''}response = next.run(request).await;"
@@ -2271,10 +2460,11 @@ module AxumDsl
       start += Db.backend(ir["database"]["adapter"]).start_lines if ir["database"]
       chain = ["axum::Router::new()"]
       plan["routes"].each_with_index do |entry, i|
-        chain << ".route(#{AxumDsl.rstr(entry['route']['path'])}, #{routing_fn(entry['route']['method'])}(route_#{i + 1}))"
+        handler = entry["route"]["cache"] ? "route_#{i + 1}.layer(#{ResponseCache.serve_layer_expr(entry['route']['path'])})" : "route_#{i + 1}"
+        chain << ".route(#{AxumDsl.rstr(entry['route']['path'])}, #{routing_fn(entry['route']['method'])}(#{handler}))"
         # `also: [:put]`: the same handler answers the other update verb (Rails' resources route both).
         entry["route"]["also"].to_a.each do |m|
-          chain << ".route(#{AxumDsl.rstr(entry['route']['path'])}, #{routing_fn(m)}(route_#{i + 1}))"
+          chain << ".route(#{AxumDsl.rstr(entry['route']['path'])}, #{routing_fn(m)}(#{handler}))"
         end
       end
       # One route per `serve_file`, and one service for each `static` mount: ServeDir nested at the mount
@@ -2298,7 +2488,11 @@ module AxumDsl
       end
       chain << ".fallback(not_found)" if ir["not_found"]
 
-      ir["before"].to_a.each_index { |i| chain << ".layer(axum::middleware::from_fn(before_#{i + 1}))" }
+      ir["before"].to_a.each_with_index do |b, i|
+        # A base filter (application_controller do) says where it was declared, above its layer.
+        chain << "// before#{b["name"] ? " :#{b["name"]}" : ""}, #{b["origin"]["file"]}:#{b["origin"]["line"]} (base)" if b.dig("origin", "base")
+        chain << ".layer(axum::middleware::from_fn(before_#{i + 1}))"
+      end
       # The response cache reads its generation outside every filter, so a commit during a filter is seen (ResponseCache).
       chain << ".layer(#{ResponseCache.layer_expr})" if ResponseCache.used?(ir)
       # The cells of `current` are made by the outermost filter layer, so a filter and its route read the same ones.
@@ -2306,11 +2500,16 @@ module AxumDsl
       # The use_layer middleware, in the emitter's fixed order (LAYER_ORDER), after every route and the
       # fallback, because axum's Router::layer only wraps what is already registered.
       LAYER_ORDER.each { |name| chain << ".layer(#{layer_expr(ir, name)})" if layer?(ir, name) }
+      # `set :profile, true`: outside every other layer, so its root span covers them all.
+      chain << ".layer(axum::middleware::from_fn(axum_dsl_profile_request))" if profile?(ir)
       chain[-1] = "#{chain[-1]};"
       # :method_override is not in LAYER_ORDER: it wraps the finished router (MethodOverride), so its method
       # change comes before routing, which Router::layer cannot do.
       # :format_extension wraps it the same way (FormatExtension), so the path is rewritten before routing too.
-      wrap = (FormatExtension.used?(ir) ? FormatExtension.wrap_lines : []) + (MethodOverride.used?(ir) ? MethodOverride.wrap_lines : [])
+      outer_layers = []
+      outer_layers << ".layer(axum::middleware::from_fn(axum_dsl_format_extension))" if FormatExtension.used?(ir)
+      outer_layers << ".layer(axum::middleware::from_fn(axum_dsl_method_override))" if MethodOverride.used?(ir)
+      wrap = outer_layers.empty? ? [] : ["    let router = axum::Router::new().fallback_service(router)#{outer_layers.join};"]
       return split_main(ir, start, chain, wrap) if ir["route_laws"]
 
       [
@@ -2318,6 +2517,7 @@ module AxumDsl
         "async fn main() -> anyhow::Result<()> {",
         "    disable_transparent_huge_pages();",
         *start,
+        *(ResponseCache.used?(ir) ? ["    use ::axum::handler::Handler as _;"] : []),
         "    let router = #{chain.join("\n        ")}",
         *wrap,
         *main_tail(ir)

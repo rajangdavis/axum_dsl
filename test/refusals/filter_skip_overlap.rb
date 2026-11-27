@@ -6,7 +6,7 @@ params :Room do
   field :id, :string, in: :path
 end
 
-before :authenticate do
+before_action :authenticate do
   "continue"
 end
 

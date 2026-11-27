@@ -136,9 +136,16 @@ module AxumDsl
 
         fn axum_dsl_active_storage_digest(secret: &[u8], data: &str) -> String {
             use ::hmac::Mac;
+            const HEX: &[u8; 16] = b"0123456789abcdef";
             let mut mac = ::hmac::Hmac::<::sha1::Sha1>::new_from_slice(axum_dsl_active_storage_hmac_key(secret)).expect("HMAC takes any key length");
             mac.update(data.as_bytes());
-            mac.finalize().into_bytes().iter().map(|byte| format!("{byte:02x}")).collect()
+            let bytes = mac.finalize().into_bytes();
+            let mut out = [0u8; 40];
+            for (i, &b) in bytes.iter().enumerate() {
+                out[i * 2] = HEX[(b >> 4) as usize];
+                out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+            }
+            String::from_utf8(out.to_vec()).expect("hex is ascii")
         }
 
         #[allow(dead_code)]
@@ -404,9 +411,16 @@ module AxumDsl
         // The lower-case hex of an HMAC-SHA256 tag: the `--<digest>` tail of every MessageVerifier message.
         fn axum_dsl_hmac_hex(key: &[u8], data: &str) -> String {
             use ::hmac::Mac;
+            const HEX: &[u8; 16] = b"0123456789abcdef";
             let mut mac = ::hmac::Hmac::<::sha2::Sha256>::new_from_slice(key).expect("HMAC takes any key length");
             mac.update(data.as_bytes());
-            mac.finalize().into_bytes().iter().map(|byte| format!("{byte:02x}")).collect()
+            let bytes = mac.finalize().into_bytes();
+            let mut out = [0u8; 64];
+            for (i, &b) in bytes.iter().enumerate() {
+                out[i * 2] = HEX[(b >> 4) as usize];
+                out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+            }
+            String::from_utf8(out.to_vec()).expect("hex is ascii")
         }
 
       RS
@@ -615,9 +629,16 @@ module AxumDsl
             // GlobalID::Verifier overrides MessageVerifier's encode with the padded URL-safe alphabet.
             let data = ::base64::engine::general_purpose::URL_SAFE.encode(json.as_bytes());
             let key = axum_dsl_signed_global_id_key(secret);
+            const HEX: &[u8; 16] = b"0123456789abcdef";
             let mut mac = ::hmac::Hmac::<::sha1::Sha1>::new_from_slice(key).expect("HMAC takes any key length");
             mac.update(data.as_bytes());
-            let digest: String = mac.finalize().into_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
+            let bytes = mac.finalize().into_bytes();
+            let mut hex_buf = [0u8; 40];
+            for (i, &b) in bytes.iter().enumerate() {
+                hex_buf[i * 2] = HEX[(b >> 4) as usize];
+                hex_buf[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+            }
+            let digest = ::std::str::from_utf8(&hex_buf).expect("hex is ascii");
             format!("{data}--{digest}")
         }
 

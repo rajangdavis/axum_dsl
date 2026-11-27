@@ -1,5 +1,5 @@
 #!/bin/sh
-# L5 end to end for the Action Cable broadcasts of the service the DSL generates from examples/cable.axum.rb: start it,
+# L5 end to end for the Action Cable broadcasts of the service the DSL generates from examples/cable/config/application.rbst: start it,
 # then test/cable_broadcast_check.mjs opens two real WebSocket clients (alice and bob, each with the signed `who`
 # cookie the service hands out) and checks, frame by frame, that a broadcast from a route, from a channel's
 # `perform` and from its lifecycle callbacks reaches exactly the subscribers on that broadcasting name as Rails'
@@ -7,14 +7,14 @@
 # string), that an unsubscribe and a closed socket leave the streams, and that a connection without the cookie is
 # told `unauthorized`. Exit zero only when every check passed. Needs node (the check is JavaScript) and curl.
 # usage: sh test/e2e_cable.sh [CRATE_DIR]      (default /tmp/axum_dsl_cable-out)
-# Build the crate first:  ruby exe/axum_dsl build examples/cable.axum.rb -o /tmp/axum_dsl_cable-out
+# Build the crate first:  ruby exe/axum_dsl build examples/cable/config/application.rbst -o /tmp/axum_dsl_cable-out
 set -eu
 
 dir=${1:-/tmp/axum_dsl_cable-out}
 here=$(cd "$(dirname "$0")" && pwd)
 host=127.0.0.1
-port=8105        # examples/cable.axum.rb: `set :port, 8105`
-name=cable       # examples/cable.axum.rb: `server "cable"` names the crate, so names this binary
+port=8105        # examples/cable/config/application.rbst: `set :port, 8105`
+name=cable       # examples/cable/config/application.rbst: `server "cable"` names the crate, so names this binary
 base="http://$host:$port"
 key=0123456789abcdef0123456789abcdef0123456789
 
@@ -61,7 +61,7 @@ listening() { curl -s -o /dev/null --max-time 2 "$base/stream_name" 2>/dev/null;
 
 if listening; then
 	echo "FAIL: something is already listening on $host:$port, so the service under test cannot bind it."
-	echo "      examples/cable.axum.rb fixes the port with \`set :port, 8105\`, and this test has no other."
+	echo "      examples/cable/config/application.rbst fixes the port with \`set :port, 8105\`, and this test has no other."
 	exit 1
 fi
 

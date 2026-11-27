@@ -1,0 +1,9 @@
+controller do
+  get "/things", action: :index do
+    t = thing_or_none(1)
+    t.nil? ? "none" : "one"
+  end
+  get "/hello", action: :hello do
+    render :hello
+  end
+end

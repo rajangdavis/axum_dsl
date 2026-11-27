@@ -112,4 +112,43 @@ class TestLater < Minitest::Test
     RB
     assert_includes main, "if go { let saved = { let __out = db_tx("
   end
+
+  def test_a_conditional_may_call_a_def
+    main = files(NOTE + <<~RB)["src/main.rs"]
+      post "/cond-def", params: :NoteIn do
+        go = params[:body] == "yes"
+        if go
+          mark
+          touch_note(id: 2, body: "b")
+        end
+        text("ok")
+      end
+      def mark
+        touch_note(id: 1, body: "a")
+      end
+    RB
+    assert_includes main, "if go { { // def mark"
+    # The def's `//` comment ends its line: the def's statements are not commented out.
+    refute_match(%r{// def mark[^\n]*touch_note}, main)
+  end
+
+  def test_a_def_in_a_conditional_inside_later_is_not_commented_out
+    main = files(NOTE + <<~RB)["src/main.rs"]
+      post "/cond-later", params: :NoteIn do
+        later do
+          go = true
+          if go
+            mark
+            touch_note(id: 2, body: "b")
+          end
+        end
+        text("ok")
+      end
+      def mark
+        touch_note(id: 1, body: "a")
+      end
+    RB
+    refute_match(%r{// def mark[^\n]*touch_note}, main)
+    assert_match(%r{// def mark[^\n]*\n[^\n]*query_touch_note}, main)
+  end
 end

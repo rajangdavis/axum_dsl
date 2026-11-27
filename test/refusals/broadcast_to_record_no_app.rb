@@ -22,7 +22,7 @@ end
 
 get "/x" do
   room = room_class_by_id(id: 1)
-  return halt(404, "") if room.nil?
+  return render plain: "", status: :not_found if room.nil?
   broadcast_remove_to room, :messages, target: "x"
   text("sent")
 end

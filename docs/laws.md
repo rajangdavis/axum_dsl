@@ -82,7 +82,7 @@ A law body may call a `query` (never an `execute`) and compare results with `==`
 service's own database, after the same startup `respond` waits for, once per test binary (so the crate is split into
 `axum_dsl_start()`/`axum_dsl_app()` as for a route law). This is how to port a hand-written statement to a relation
 and prove the port: keep the old statement beside the new one and assert that both return the same records, in the
-same order, for generated arguments (`examples/query_laws.axum.rb`).
+same order, for generated arguments (`examples/query_laws/config/application.rbst`).
 
 ```ruby
 query :recent_notes_sql, args: { limit: :i64 }, returns: list(:Note), sql: "SELECT id, body, created_at, tag FROM notes ORDER BY id DESC LIMIT :limit"

@@ -93,6 +93,10 @@ module AxumDsl
       # The time stamp SQLite writes into created_at and updated_at.
       NOW = Expr.new("strftime('%Y-%m-%d %H:%M:%f', 'now')", :string, nil).freeze
 
+      # A random version 4 UUID, as SQLite writes one (`Random.uuid` of a `before_create`).
+      UUID = Expr.new("lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-' || " \
+                      "substr('89ab', (abs(random()) % 4) + 1, 1) || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6)))", :string, nil).freeze
+
       OPS = %w[> >= < <= <> LIKE].freeze
 
       # What one statement is rendered against: the relation, the schema, whether any join makes columns
@@ -256,7 +260,9 @@ module AxumDsl
           { name: item_name(s), type: type, optional: optional }
         end
         # sources: field name => the type graph ids its type comes from (the AST-level record of "takes its type from")
-        { sql: sql, returns: { shape: shape, fields: fields }, sources: items.to_h { |s| [item_name(s), source_ids(s.value, ctx)] } }
+        # columns: field name => the column of the root table it is read from (a plain `select(:role)`), for the enum a record field keeps
+        columns = items.select { |s| s.value.is_a?(Col) && s.value.table.nil? }.to_h { |s| [item_name(s), s.value.column.to_s] }
+        { sql: sql, returns: { shape: shape, fields: fields }, sources: items.to_h { |s| [item_name(s), source_ids(s.value, ctx)] }, columns: columns }
       end
 
       # `last(n)`: the inner query takes the last n rows by reversing every order term, the outer one puts them back in the

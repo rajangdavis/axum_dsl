@@ -330,7 +330,11 @@ module AxumDsl
     SOUND_RUNTIME = <<~'RS'
       // The plain text of an HTML string: its tags removed, its entities read, stripped.
       fn axum_dsl_plain_text(html: &str) -> String {
-          let cleaned = ::ammonia::Builder::empty().clean(html).to_string();
+          if !html.contains('<') && !html.contains('&') {
+              return axum_dsl_ruby_strip(html).to_string();
+          }
+          static EMPTY: std::sync::LazyLock<::ammonia::Builder<'static>> = std::sync::LazyLock::new(::ammonia::Builder::empty);
+          let cleaned = EMPTY.clean(html).to_string();
           let text = cleaned
               .replace("&nbsp;", "\u{a0}")
               .replace("&lt;", "<")
@@ -1020,10 +1024,16 @@ module AxumDsl
     # Rails' String#all_emoji? (lib/rails_ext/string.rb) over the plain text of an HTML string, for `{% if x|all_emoji %}`.
     EMOJI = <<~'RS'
       fn axum_dsl_all_emoji(html: &str) -> bool {
+          // Every Emoji_Presentation / Extended_Pictographic code point is non-ASCII (>= U+00A9);
+          // pure ASCII HTML without numeric character references cannot be all-emoji.
+          if html.is_ascii() && !html.contains("&#") {
+              return false;
+          }
+          static EMPTY: std::sync::LazyLock<::ammonia::Builder<'static>> = std::sync::LazyLock::new(::ammonia::Builder::empty);
           static EMOJI: std::sync::LazyLock<::regex::Regex> = std::sync::LazyLock::new(|| {
               ::regex::Regex::new(r"\A(?:\p{Emoji_Presentation}|\p{Extended_Pictographic}|\x{FE0F})+\z").expect("emoji pattern")
           });
-          EMOJI.is_match(::ammonia::Builder::empty().clean(html).to_string().trim())
+          EMOJI.is_match(EMPTY.clean(html).to_string().trim())
       }
     RS
 

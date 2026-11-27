@@ -36,7 +36,14 @@ def sorbet_type(kind)
   return "T.any(Symbol, String)" if kind == :model_name # model :Room, or "Account::Bot"
   return "T.any(Symbol, T::Hash[Symbol, Symbol])" if kind == :camel_or_actions # resources: one group, or one per action
   return "T.any(String, T::Hash[Symbol, String])" if kind == :str_or_actions # resources: one text, or one per action
-  return "T.untyped" if kind == :lambda # -> { where(...) }: the compiler reads it with Prism
+  return "T.any(Symbol, T::Hash[Symbol, Symbol])" if kind == :private_or_actions # resources: cache: for every action, or per action
+  return "T.any(T::Array[Symbol], T::Hash[Symbol, T::Array[Symbol]])" if kind == :snakes_or_actions # resources: skip: for every action, or per action
+  return "T::Hash[Symbol, Symbol]" if kind == :actions # resources: the def each action reaches
+  return "T.untyped" if kind == :errclass # ActiveRecord::RecordNotFound: a class the compiler reads with Prism, not one Sorbet knows
+  return "T.untyped" if kind == :lambda || kind == :callback_body # -> { where(...) }: the compiler reads it with Prism
+  # enum :role, %i[a b], { a: 0, b: 1 }, { a: "a" }, or %w[a b].index_by(&:itself) (a Hash of the names)
+  return "T.any(T::Array[Symbol], T::Hash[Symbol, T.any(Integer, String)], T::Hash[String, String])" if kind == :enum_values
+  return "T.any(Symbol, T::Boolean)" if kind == :enum_prefix # prefix: :involved_in, or true for the column name
   return "T.any(Symbol, T.class_of(AxumDsl::Opaque))" if kind == :fieldtype # :i64, map(:i64), or a type a binding owns
 
   "Symbol"
@@ -59,15 +66,16 @@ def method_src(name, sig)
       sparams << "#{key}: #{sorbet_type(kind)}"
       defs << "#{key}:"
     else
-      sparams << "#{key}: T.nilable(#{sorbet_type(kind)})"
+      sparams << (sorbet_type(kind) == "T.untyped" ? "#{key}: T.untyped" : "#{key}: T.nilable(#{sorbet_type(kind)})") # T.nilable(T.untyped) is redundant
       defs << "#{key}: nil"
     end
   end
   case sig[:block]
   when :decls
-    # A fragment holds what a file holds, and the file level IS this rbi's top level, which has no
-    # scope class of its own: its block is untyped. Every other decl block names the class it binds.
-    block_type = name == :fragment ? "T.untyped" : "T.proc.bind(#{scope(name)}).void"
+    # A fragment holds what a file holds, and application_controller holds top-level calls; the file level IS this
+    # rbi's top level, which has no scope class of its own: their blocks are untyped. Every other decl block names the
+    # class it binds.
+    block_type = %i[fragment application_controller].include?(name) ? "T.untyped" : "T.proc.bind(#{scope(name)}).void"
     block_type = "T.nilable(#{block_type})" if sig[:optional_block]
     sparams << "blk: #{block_type}"
     defs << "&blk"
@@ -90,8 +98,9 @@ end
 # gets a reader overload over the SIG table's declaration sig, and the SIG sigs of `setting` and `current` are
 # replaced by one relaxed sig each, because Sorbet cannot pick an overload on a missing keyword argument.
 BODY_SURFACE = {
-  # params[:name] reads a route's input; the declaration sig follows this one, from the SIG table.
-  params: ["sig { returns(T::Hash[T.any(Symbol, String), T.untyped]) }"],
+  # params[:name] reads a route's input and params.expect(user: [:name]) is Rails' strong-params envelope; the declaration sig
+  # follows this one, from the SIG table. T.untyped (the values were T.untyped already) lets `expect` and `[]` both type.
+  params: ["sig { returns(T.untyped) }"],
   # errors[:name] reads the generated check()'s message for that field, and "" when the request passed it
   # (or that field had no violation): a String, never nil, so a body interpolates it with no conditional.
   # The value type is T.untyped rather than String because Sorbet types Hash#[] as T.nilable(V) whatever V
@@ -105,14 +114,14 @@ BODY_SURFACE = {
                         "secret: T.nilable(T::Boolean), type: T.nilable(Symbol)).returns(T.untyped) }",
             "def setting(name, env: nil, description: nil, default: nil, optional: nil, secret: nil, type: nil); end"],
   # The response helpers: values the emitter turns into ::axum::response::Response.
-  text: ["sig { params(value: T.any(String, Integer, Float, T::Boolean), status: T.nilable(Integer), content_type: T.nilable(String)).returns(T.untyped) }",
+  text: ["sig { params(value: T.any(String, Integer, Float, T::Boolean), status: T.nilable(T.any(Integer, Symbol)), content_type: T.nilable(String)).returns(T.untyped) }",
          "def text(value, status: nil, content_type: nil); end"],
-  html: ["sig { params(value: T.any(String, Integer, Float, T::Boolean), status: T.nilable(Integer), content_type: T.nilable(String)).returns(T.untyped) }",
+  html: ["sig { params(value: T.any(String, Integer, Float, T::Boolean), status: T.nilable(T.any(Integer, Symbol)), content_type: T.nilable(String)).returns(T.untyped) }",
          "def html(value, status: nil, content_type: nil); end"],
-  json: ["sig { params(value: T.untyped, status: T.nilable(Integer), content_type: T.nilable(String)).returns(T.untyped) }",
+  json: ["sig { params(value: T.untyped, status: T.nilable(T.any(Integer, Symbol)), content_type: T.nilable(String)).returns(T.untyped) }",
          "def json(value, status: nil, content_type: nil); end"],
-  redirect: ["sig { params(path: String, status: T.nilable(Integer), notice: T.nilable(Symbol), alert: T.nilable(Symbol)).returns(T.untyped) }",
-             "def redirect(path, status: nil, notice: nil, alert: nil); end"],
+  redirect_to: ["sig { params(path: String, status: T.nilable(T.any(Integer, Symbol)), notice: T.nilable(Symbol), alert: T.nilable(Symbol)).returns(T.untyped) }",
+                "def redirect_to(path, status: nil, notice: nil, alert: nil); end"],
   halt: ["sig { params(status: T.any(Integer, Symbol), body: T.untyped).returns(T.untyped) }",
          "def halt(status, body = nil); end"],
   # head(status) is Rails' `head :forbidden`: an empty text/html response from the action. The HEAD route verb
@@ -125,15 +134,18 @@ BODY_SURFACE = {
   # Sorbet cannot check that a hash's keys are exactly the names the view's markers read -- the compiler does
   # (the eight marker forms, `{% raw %}` among them, are in docs/views.md), and `layout: nil` opts a render
   # out of the `set :layout` default.
-  render: ["sig { params(name: T.any(Symbol, String), locals: T.untyped, layout: T.nilable(T.any(Symbol, String)), status: T.nilable(Integer), content_type: T.nilable(String), frame_layout: T.nilable(T::Boolean)).returns(T.untyped) }",
-           "def render(name, locals: nil, layout: nil, status: nil, content_type: nil, frame_layout: nil); end"],
+  render: ["sig { params(name: T.nilable(T.any(Symbol, String)), plain: T.untyped, locals: T.untyped, layout: T.nilable(T.any(Symbol, String, FalseClass)), status: T.nilable(T.any(Integer, Symbol)), content_type: T.nilable(String), frame_layout: T.nilable(T::Boolean)).returns(T.untyped) }",
+           "def render(name = nil, plain: nil, locals: nil, layout: nil, status: nil, content_type: nil, frame_layout: nil); end"],
   # send_file(path, content_type:): a response whose body is the file at a path computed when the request
   # runs. The content type is required because the compiler does not guess one from the path.
-  send_file: ["sig { params(path: String, status: T.nilable(Integer), content_type: T.nilable(String), disposition: T.nilable(Symbol)).returns(T.untyped) }",
+  send_file: ["sig { params(path: String, status: T.nilable(T.any(Integer, Symbol)), content_type: T.nilable(String), disposition: T.nilable(Symbol)).returns(T.untyped) }",
               "def send_file(path, status: nil, content_type: nil, disposition: nil); end"],
-  # rails_signed_id(token, purpose:, secret:, check_expiry:): the integer id inside a Rails 8 signed ID, or nil.
-  rails_signed_id: ["sig { params(token: String, purpose: String, secret: Symbol, check_expiry: T::Boolean).returns(T.nilable(Integer)) }",
-                    "def rails_signed_id(token, purpose:, secret:, check_expiry: false); end"],
+  # find_signed(token, purpose:, secret:, check_expiry:): the integer id inside a Rails 8 signed ID, or nil.
+  find_signed: ["sig { params(token: String, purpose: String, secret: Symbol, check_expiry: T::Boolean).returns(T.nilable(Integer)) }",
+                "def find_signed(token, purpose:, secret:, check_expiry: false); end"],
+  # find_signed!: the same id, or ActiveSupport::MessageVerifier::InvalidSignature.
+  find_signed!: ["sig { params(token: String, purpose: String, secret: Symbol, check_expiry: T::Boolean).returns(Integer) }",
+                 "def find_signed!(token, purpose:, secret:, check_expiry: false); end"],
   # rails_signed_id_for(id, purpose:, secret:): the token Rails' `signed_id(purpose:)` writes for an integer id.
   rails_signed_id_for: ["sig { params(id: Integer, purpose: String, secret: Symbol, expires_in: Integer).returns(String) }",
                         "def rails_signed_id_for(id, purpose:, secret:, expires_in: 0); end"],
@@ -153,7 +165,7 @@ BODY_SURFACE = {
   json_array: ["sig { params(values: T::Array[String]).returns(String) }",
                "def json_array(values); end"],
   # The Action Cable broadcasts (docs/cable.md): a JSON object to a broadcasting name, to the channel's own stream, or a
-  # Turbo Stream tag to a stream's name; render_string is the markup the tag carries.
+  # Turbo Stream tag to a stream's name; render_to_string is the markup the tag carries.
   broadcast: ["sig { params(name: String, message: T::Hash[String, T.untyped]).void }",
               "def broadcast(name, message); end"],
   broadcast_to: ["sig { params(message: T::Hash[String, T.untyped]).void }",
@@ -161,6 +173,8 @@ BODY_SURFACE = {
   # Rails' close_remote_connections: every open connection of the user (an id, or a string current's string) is sent the remote disconnect and closed.
   close_remote_connections: ["sig { params(user: T.any(Integer, String), reconnect: T.nilable(T::Boolean)).void }",
                              "def close_remote_connections(user, reconnect: nil); end"],
+  "cable_subscribers?": ["sig { returns(T::Boolean) }",
+                         "def cable_subscribers?; end"],
   broadcast_turbo: ["sig { params(parts: T.any(String, Symbol), action: Symbol, target: String, html: T.nilable(String), maintain_scroll: T.nilable(T::Boolean)).void }",
                     "def broadcast_turbo(*parts, action:, target:, html: nil, maintain_scroll: nil); end"],
   # broadcast_<action>_to(streamable, *parts, target:, html:, app:): turbo-rails' broadcast_<action>_to, sugar for broadcast_turbo.
@@ -176,6 +190,8 @@ BODY_SURFACE = {
                         "def broadcast_remove_to(streamable, *parts, target:, maintain_scroll: nil, app: nil); end"],
   render_string: ["sig { params(name: T.any(Symbol, String), locals: T.untyped).returns(String) }",
                   "def render_string(name, locals: nil); end"],
+  render_to_string: ["sig { params(name: T.any(Symbol, String), locals: T.untyped).returns(String) }",
+                     "def render_to_string(name, locals: nil); end"],
   # urlsafe_base64(text): Base64.urlsafe_encode64 (padded).
   urlsafe_base64: ["sig { params(text: String).returns(String) }",
                    "def urlsafe_base64(text); end"],
@@ -193,8 +209,11 @@ BODY_SURFACE = {
   image_variant: ["sig { params(path: String, filename: String, width: Integer, height: Integer).returns(T.untyped) }",
                   "def image_variant(path, filename, width, height); end"],
   # attach(:avatar, owner_id, stored, fresh: true): what a `has_one_attached :avatar` of a model makes run, inside a transaction; stored is upload&.store_file(root).
-  attach: ["sig { params(name: Symbol, owner_id: Integer, stored: T.untyped, fresh: T.nilable(T::Boolean)).returns(Integer) }",
-           "def attach(name, owner_id, stored, fresh: nil); end"],
+  attach: ["sig { params(name: Symbol, owner_id: Integer, stored: T.untyped, fresh: T.nilable(T::Boolean), replace: T.nilable(Symbol)).returns(Integer) }",
+           "def attach(name, owner_id, stored, fresh: nil, replace: nil); end"],
+  # purge(:avatar, owner_id): what avatar.destroy and its purge job do for a `has_one_attached :avatar`, inside a transaction.
+  purge: ["sig { params(name: Symbol, owner_id: Integer).returns(Integer) }",
+          "def purge(name, owner_id); end"],
   opengraph_unfurl: ["sig { params(url: String).returns(T.nilable(String)) }",
                      "def opengraph_unfurl(url); end"],
   # web_push(...): one Web Push delivery, 1 when the subscription is to be invalidated.
@@ -307,12 +326,17 @@ BODY_SURFACE = {
             "def respond(method, path, body: nil, headers: nil); end"],
   rate_limited?: ["sig { params(name: String, to: Integer, within: Integer).returns(T::Boolean) }",
                   "def rate_limited?(name, to:, within:); end"],
+  # request: Rails' request object, read only as `request.get?`, `request.head?` and `request.remote_ip`.
+  request: ["sig { returns(T.untyped) }",
+            "def request; end"],
   request_referrer: ["sig { returns(String) }",
                      "def request_referrer; end"],
   turbo_frame_request?: ["sig { returns(T::Boolean) }",
                          "def turbo_frame_request?; end"],
   turbo_stream_request?: ["sig { returns(T::Boolean) }",
                           "def turbo_stream_request?; end"],
+  respond_to: ["sig { params(blk: T.untyped).returns(T.untyped) }",
+               "def respond_to(&blk); end"],
   # current(:name) reads a per-request value; its declaration form (a name, `returns:` and a block) shares this
   # one relaxed sig, as `setting` does, because Sorbet cannot pick an overload on a missing keyword argument.
   current: ["sig { params(name: Symbol, returns: T.untyped, required: T.nilable(Symbol), reader: T.nilable(Symbol), blk: T.untyped).returns(T.untyped) }",
@@ -320,13 +344,18 @@ BODY_SURFACE = {
   # take_flash reads the flash the redirect into this page carried (a Flash::Message record: on, alert, key, text).
   take_flash: ["sig { returns(T.untyped) }",
                "def take_flash; end"],
+  # no_flash is the empty Flash::Message (a layout's default `flash` view_local); flash_now(alert: "text") is Rails' flash.now. Neither touches the cookie.
+  no_flash: ["sig { returns(T.untyped) }",
+             "def no_flash; end"],
+  flash_now: ["sig { params(alert: T.nilable(String), notice: T.nilable(String)).returns(T.untyped) }",
+              "def flash_now(alert: nil, notice: nil); end"],
   # t("bots.index.title", name: value): Rails' translation lookup (config/locales/*.yml, read at compile time); a String.
   t: ["sig { params(key: String, args: T.untyped).returns(String) }",
       "def t(key, **args); end"]
 }.freeze
 
 by_ctx = Hash.new { |h, k| h[k] = [] }
-AxumDsl.each_sig { |name, sig| Array(sig.fetch(:in)).each { |ctx| by_ctx[ctx] << [name, sig] } }
+AxumDsl.each_sig { |name, sig| next if sig[:renamed_to]; Array(sig.fetch(:in)).each { |ctx| by_ctx[ctx] << [name, sig] } }
 
 lines = [
   "# typed: strict",

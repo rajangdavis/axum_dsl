@@ -147,7 +147,7 @@ MAP_OF_MAPS_PROBE = <<~'RB'
 RB
 
 # The route surface: a `:name` path capture, a params block with the whole constraint set, `params[:x]` reads,
-# a typed helper, and the response helpers `status`, `text`, `json`, `redirect` and `halt`.
+# a typed helper, and the response helpers `status`, `text`, `json`, `redirect_to` and `halt`.
 SURFACE_ROUTE_PROBE = <<~'RB'
   server "probe", version: "0.1.0"
   set :port, 8080
@@ -173,7 +173,7 @@ SURFACE_ROUTE_PROBE = <<~'RB'
   end
 
   get "/moved" do
-    redirect "/items/1"
+    redirect_to "/items/1"
   end
 
   get "/nope" do
@@ -384,7 +384,7 @@ PROBES = [
   [:probe, "def inside a body",              "def helper(x) = x\n          helper(s)"],
 
   # The Sinatra/axum surface: routes, filters, a typed helper, the response helpers and the path syntax.
-  [:probe, "routes: :name capture + params + params[:x] + status/text/json/redirect/halt", { source: SURFACE_ROUTE_PROBE }],
+  [:probe, "routes: :name capture + params + params[:x] + status/text/json/redirect_to/halt", { source: SURFACE_ROUTE_PROBE }],
   [:probe, "filters: before + content_type, not_found, error", { source: SURFACE_FILTERS_PROBE }],
   [:probe, "settings: read in a route, a before filter and not_found", { source: SETTINGS_PROBE }],
   [:probe, "f64 list: sum/min/sort/join/include?", { source: FLOAT_LIST_PROBE }],

@@ -2,7 +2,7 @@
 server "refuse", version: "0.1.0"
 set :port, 8080
 
-before do
+before_action do
   content_type(:json)
   text("x", content_type: "text/html")
 end

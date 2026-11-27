@@ -1,17 +1,17 @@
 #!/bin/sh
-# L5 end to end for the axum service the DSL generates from examples/split.axum.rb, the example that is
+# L5 end to end for the axum service the DSL generates from examples/split/split.axum.rb, the example that is
 # split across files with `use_dsl`: start it, speak HTTP to it, and check one route from each file --
 # the root, split/routes.axum.rb, and split/status.axum.rb (a fragment included by a fragment) -- plus the
 # params block that split/params.axum.rb declares and the routes in split/routes.axum.rb use. Exit zero
 # only when every check passed. Needs curl or ruby.
 # usage: sh test/e2e_split.sh [CRATE_DIR]      (default /tmp/axum_dsl_split-out)
-# Build the crate first:  ruby exe/axum_dsl build examples/split.axum.rb -o /tmp/axum_dsl_split-out
+# Build the crate first:  ruby exe/axum_dsl build examples/split/split.axum.rb -o /tmp/axum_dsl_split-out
 set -eu
 
 dir=${1:-/tmp/axum_dsl_split-out}
 host=127.0.0.1
-port=8082        # examples/split.axum.rb: `set :port, 8082`
-name=splitter  # examples/split.axum.rb: `server "splitter"` names the crate, so names this binary
+port=8082        # examples/split/split.axum.rb: `set :port, 8082`
+name=splitter  # examples/split/split.axum.rb: `server "splitter"` names the crate, so names this binary
 base="http://$host:$port"
 repo=$(dirname "$0")/..
 
@@ -89,7 +89,7 @@ trap 'exit 129' HUP
 # a reason to test somebody else's service.
 if listening; then
 	echo "FAIL: something is already listening on $host:$port, so the service under test cannot bind it."
-	echo "      examples/split.axum.rb fixes the port with \`set :port, 8082\`, and this test has no other."
+	echo "      examples/split/split.axum.rb fixes the port with \`set :port, 8082\`, and this test has no other."
 	echo "      Nothing was started by this test. Stop what holds $host:$port and run it again."
 	exit 1
 fi

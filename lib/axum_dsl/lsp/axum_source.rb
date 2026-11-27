@@ -7,10 +7,13 @@ module AxumDsl
     # include others, what a statement (`query` / `execute`) is and how the compiler rendered it, where a
     # `render` finds its view, which compiler entry declares a name.
     module AxumSource
-      GLOB = "*.axum.rb"
+      EXTENSIONS = %w[.rbst .axum.rb].freeze
+      GLOB = "*.{rbst,axum.rb}"
       USE_DSL = /^[ \t]*use_dsl[ \t(]*"([^"]+)"/
 
       module_function
+
+      def dsl_file?(path) = EXTENSIONS.any? { |ext| path.to_s.end_with?(ext) }
 
       # The relative paths a DSL text splices in with `use_dsl`.
       def includes(text) = text.scan(USE_DSL).flatten
@@ -22,16 +25,42 @@ module AxumDsl
         !(top.is_a?(Prism::CallNode) && Reader::FILE_KINDS.include?(top.name))
       end
 
+      # The root file of the app `path` is under (the config/application.rbst of a folder above it), or nil.
+      def app_root_file(path)
+        dir = File.dirname(File.expand_path(path))
+        loop do
+          file = File.join(dir, R2rCore::Layout::AXUM.root_file)
+          return file if File.file?(file)
+
+          parent = File.dirname(dir)
+          return nil if parent == dir
+
+          dir = parent
+        end
+      end
+
+      # The root file for `path` (`text`): a `use_dsl` root first, else the app tree's config/application.rbst
+      # when `text` is a non-root file (model, controller, concern, fragment).
+      def root_for(roots, path, text)
+        root = roots.find(path)
+        return root if root
+        return nil if root?(text)
+
+        tree = app_root_file(path)
+        tree && AxumDsl.canon(tree)
+      end
+
       # name => the IR entry of every `query` and `execute` the compile read.
       def statements(ir) = ir ? ir["queries"].to_a.to_h { |q| [q["name"], q] } : {}
 
       # The hover of a statement: its kind, arguments, result, where it is declared and the SQL that runs,
       # exactly as the compiler holds it (a relation block's SQL is the one the compiler rendered; a `destroy`
       # lists its statements in the order they run).
-      def statement_markdown(query)
+      def statement_markdown(query, migration_sql = nil)
         lines = ["**`#{query['name']}`** - #{query['kind']}", ""]
         lines << "- args: #{args_text(query['args'])}"
         lines << "- returns: #{returns_text(query)}"
+        lines << "- #{raises_text(statement_raises(query, migration_sql), "#{query['kind']} `#{query['name']}`")}"
         lines << "- declared at `#{query['at']}`"
         lines << ""
         sqls = query["sqls"]
@@ -43,6 +72,25 @@ module AxumDsl
         end
         lines.join("\n")
       end
+
+      # The kinds a call of the statement can raise: a database error, and a UNIQUE or PRIMARY KEY violation for a write
+      # that can hit one (the same rule the body compiler records in a body's `raises`).
+      def statement_raises(query, migration_sql)
+        (Db::Unique.risk?(query, migration_sql) ? ["RecordNotUnique"] : []) + (query["validate_password"] ? ["RecordInvalid"] : []) + ["Other"]
+      end
+
+      # "raises: RecordNotUnique, Other (execute `x`)", or the helper's kinds through the helper.
+      def raises_text(kinds, source)
+        kinds.empty? ? "raises: nothing (#{source})" : "raises: #{kinds.join(', ')} (#{source})"
+      end
+
+      # The kinds a call of the user helper `name` can raise, from the compile's IR, or nil when it is not a helper.
+      def helper_raises(ir, name)
+        helper = ir && ir["user_helpers"].to_a.find { |h| h["name"] == name }
+        helper && helper["body"]["raises"].to_h.keys
+      end
+
+      def migration_sql(ir) = ir && ir["migrations"] && ir["migrations"]["files"].map { |f| f["sql"] }.join("\n")
 
       def args_text(args)
         pairs = args.to_a
@@ -83,13 +131,37 @@ module AxumDsl
       # The file `render :name` reads, or nil when there is none: the views folder (`set :views`, else the
       # default) beside the root file.
       def view_file(ir, root_path, name)
-        dir = (ir && ir["views"]) || Views::DEFAULT_DIR
+        dir = (ir && ir["views"]) || Views.default_dir(root_path)
         rel = Views.rel(name, dir, bad: ->(message) { raise ArgumentError, message })
         return nil if rel.nil?
 
         real = File.expand_path(rel, Views.folder(root_path))
         real if File.file?(real) || Sources[real]
       rescue ArgumentError, SystemCallError
+        nil
+      end
+
+      # View template names (as strings without .html) under the app's views folder, for `render :` completion.
+      def view_names(ir, root_path)
+        dir = (ir && ir["views"]) || Views.default_dir(root_path)
+        base = File.expand_path(dir, Views.folder(root_path))
+        return [] unless File.directory?(base)
+
+        Dir.glob("**/*.html", base: base).sort.map { |rel| rel.delete_suffix(".html") }
+      rescue SystemCallError
+        []
+      end
+
+      # File path of a Rails-style controller name ("Rooms", "Accounts::Bots") in the app tree, if present.
+      def controller_file(root_path, name)
+        return nil if root_path.nil? || name.to_s.empty?
+
+        rel = name.to_s.split("::").map { |seg| seg.gsub(/([A-Z]+)([A-Z][a-z])/, '\1_\2').gsub(/([a-z\d])([A-Z])/, '\1_\2').downcase }.join("/")
+        app_dir = File.dirname(File.dirname(File.expand_path(root_path)))
+        EXTENSIONS.each do |ext|
+          path = File.join(app_dir, "app/controllers", "#{rel}_controller#{ext}")
+          return AxumDsl.canon(path) if File.file?(path) || Sources[path]
+        end
         nil
       end
     end

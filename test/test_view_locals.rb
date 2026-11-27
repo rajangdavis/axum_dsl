@@ -272,9 +272,9 @@ class TestViewLocals < Minitest::Test
     assert_includes msg, "both the `page_locals` entry `title:` and a field of Note"
   end
 
-  def test_render_string_takes_from_too
-    from = compile(note_route(%(text(render_string(:note, from: n, locals: { room: "r" })))), NOTE_VIEWS)
-    explicit = compile(note_route(%(text(render_string(:note, locals: { room: "r", title: n.title, body: n.body })))), NOTE_VIEWS)
+  def test_render_to_string_takes_from_too
+    from = compile(note_route(%(text(render_to_string(:note, from: n, locals: { room: "r" })))), NOTE_VIEWS)
+    explicit = compile(note_route(%(text(render_to_string(:note, locals: { room: "r", title: n.title, body: n.body })))), NOTE_VIEWS)
     assert_same_rust explicit, from
   end
 
@@ -382,6 +382,41 @@ class TestViewLocals < Minitest::Test
       src = g.node(g.sources(view).first.from)
       assert_includes g.hover_markdown(src.file, src.line, src.col).to_s, view
     end
+  end
+
+  # --- an `@x` read takes every path a local read takes: same Rust, only the name differs -------------------------
+
+  DB_EXEC = <<~RB
+    database :sqlite, path: "x.db"
+    execute :add_note, args: { body: :string }, sql: "INSERT INTO notes (body) VALUES (:body)"
+  RB
+
+  DB_QUERY = <<~RB
+    database :sqlite, path: "x.db"
+    query :find_title, args: { id: :i64 }, returns: :string?, sql: "SELECT body FROM notes WHERE id = :id"
+  RB
+
+  # The same route written with a local `title` and with `@title`; both views print the title.
+  def assert_ivar_same_rust(decls, body_with_ivar)
+    ivar = compile(decls + body_with_ivar, { "home.html" => "<p>{{ @title }}{{ shout }}</p>\n" })
+    local = compile(decls + body_with_ivar.gsub("@title", "title"), { "home.html" => "<p>{{ title }}{{ shout }}</p>\n" })
+    assert_same_rust local, ivar
+    ivar
+  end
+
+  def test_an_ivar_read_inside_a_transaction_is_captured_like_a_local
+    main = assert_ivar_same_rust(DB_EXEC, %(post "/" do\n  @title = "Hi".upcase\n  transaction do\n    add_note(body: @title)\n  end\n  shout = ""\n  render :home, locals: { shout: shout }\nend\n))
+    assert_includes main, "let title = title.clone();"
+  end
+
+  def test_an_ivar_read_inside_a_later_block_is_captured_like_a_local
+    main = assert_ivar_same_rust(DB_EXEC, %(post "/" do\n  @title = "Hi".upcase\n  later do\n    add_note(body: @title)\n  end\n  shout = ""\n  render :home, locals: { shout: shout }\nend\n))
+    assert_includes main, "let title = title.clone();"
+  end
+
+  def test_a_nil_guard_on_an_ivar_narrows_like_a_local
+    main = assert_ivar_same_rust(DB_QUERY, %(get "/" do\n  @title = find_title(id: 1)\n  return render plain: "", status: :not_found if @title.nil?\n  shout = @title.upcase\n  render :home, locals: { shout: shout }\nend\n))
+    assert_includes main, "let title = match title { Some(__v) => __v,"
   end
 end
 

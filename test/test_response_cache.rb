@@ -42,17 +42,17 @@ class TestResponseCache < Minitest::Test
   def test_a_cached_route_looks_up_first_and_admits_last
     main = files(ROUTES).fetch("src/main.rs")
     assert_includes main, "const AXUM_DSL_CACHE_ROUTES: &[&str] = &[\"/rooms/{id}\"];"
-    assert_includes main, "axum_dsl_cache_lookup(\"/rooms/{id}\", __cache_ticket.0"
-    assert_includes main, "axum_dsl_cache_admit(__cache_admit, response).await"
+    assert_includes main, "axum_dsl_cache_serve(\"/rooms/{id}\", req, next)"
+    assert_includes main, "axum_dsl_cache_admit(admit, response).await"
     assert_includes main, "axum_dsl_cache_open(&path, 64)?;"
     assert_includes main, ".layer(::axum::middleware::from_fn(axum_dsl_cache_begin))"
     assert_includes main, "SQLITE_OPEN_READ_ONLY"
-    assert_equal 1, main.scan("axum_dsl_cache_lookup(\"").size, "the plain route must not look anything up"
+    assert_equal 1, main.scan("axum_dsl_cache_serve(\"").size, "the plain route must not look anything up"
     assert_includes files(ROUTES).fetch("Cargo.toml"), "sha2 = \"0.10\""
   end
 
   def test_the_cache_layer_is_outside_every_before_filter
-    main = files("before :guard do\n  \"continue\"\nend\n#{ROUTES}").fetch("src/main.rs")
+    main = files("before_action :guard do\n  \"continue\"\nend\n#{ROUTES}").fetch("src/main.rs")
     assert_operator main.index("from_fn(before_1)"), :<, main.index("from_fn(axum_dsl_cache_begin)")
   end
 
@@ -125,5 +125,16 @@ class TestResponseCache < Minitest::Test
     assert_includes main, "GzEncoder::new(Vec::new()"
     assert_includes main, "content-encoding\", ::axum::http::HeaderValue::from_static(\"gzip\")"
     assert_equal 1, generated.fetch("Cargo.toml").scan(/^flate2 = /).size, "the shared deflate dependency must appear once"
+  end
+
+  def test_lookup_uses_singleflight_and_own_commit_syncs_observer
+    main = files(ROUTES).fetch("src/main.rs")
+    assert_includes main, "async fn axum_dsl_cache_lookup("
+    assert_includes main, "async fn axum_dsl_cache_serve("
+    assert_includes main, "struct AxumDslCacheFlight"
+    assert_includes main, "struct AxumDslCacheObserver"
+    assert_includes main, "axum_dsl_cache_serve(\"/rooms/{id}\", req, next)"
+    assert_includes main, "if cache.generation.load(::std::sync::atomic::Ordering::Acquire) != generation {"
+    assert_includes main, "if pages == 0 {"
   end
 end

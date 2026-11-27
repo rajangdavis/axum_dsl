@@ -75,6 +75,9 @@ class TestLsp < Minitest::Test
       init = response(messages, 1)
       caps = init.dig("result", "capabilities")
       assert_equal true, caps["hoverProvider"]
+      assert_equal true, caps["documentSymbolProvider"]
+      assert_equal true, caps["inlayHintProvider"]
+      assert caps["codeActionProvider"], "initialize must advertise codeActionProvider"
       assert caps["completionProvider"], "initialize must advertise completionProvider"
       assert caps.dig("textDocumentSync", "openClose"), "initialize must advertise document sync"
       assert_equal "axum_dsl", init.dig("result", "serverInfo", "name")
@@ -225,7 +228,7 @@ class TestLsp < Minitest::Test
       params :Pick do
         field :id, :i64, in: :query
       end
-      before :guard, only: [:show]
+      before_action :guard, only: [:show]
       get "/things", action: :index do
         "all"
       end
@@ -269,7 +272,7 @@ class TestLsp < Minitest::Test
         definition_at(6, ctl, THINGS_CONTROLLER, "a_room(id: 1)", 0),             # a statement, in another file
         definition_at(7, ctl, THINGS_CONTROLLER, "thing_or_none(1)", 0),          # a def, in another file
         definition_at(8, ctl, THINGS_CONTROLLER, "params: :Pick", 9),             # a params group
-        definition_at(9, ctl, THINGS_CONTROLLER, "before :guard", 8),             # a filter: its def
+        definition_at(9, ctl, THINGS_CONTROLLER, "before_action :guard", 15),           # a filter: its def
         definition_at(10, ctl, THINGS_CONTROLLER, "render :home", 8),             # a view
         definition_at(11, ctl, THINGS_CONTROLLER, "\"all\"", 1),                  # nothing
         notification("textDocument/didOpen", textDocument: { uri: thing, languageId: "ruby", version: 1, text: THING_MODEL }),
@@ -340,8 +343,8 @@ class TestLsp < Minitest::Test
     server "kinds", version: "0.1.0"
     setting :secret_key, env: "SECRET_KEY_BASE", secret: true
     cookies secret: :secret_key
-    before :authenticate do
-      return redirect("/login") if current_user.nil?
+    before_action :authenticate do
+      return redirect_to("/login") if current_user.nil?
       "continue"
     end
     current :user, returns: :string?, required: :authenticate, reader: :current_user do
@@ -372,7 +375,7 @@ class TestLsp < Minitest::Test
       assert_empty err
       assert_empty messages.find { |m| m["method"] == "textDocument/publishDiagnostics" }.dig("params", "diagnostics")
       assert_equal line_of(CURRENT_DOC, "current :user"), definition_result(messages, 2)[:line]
-      assert_equal line_of(CURRENT_DOC, "before :authenticate"), definition_result(messages, 3)[:line]
+      assert_equal line_of(CURRENT_DOC, "before_action :authenticate"), definition_result(messages, 3)[:line]
     end
   end
 
@@ -434,24 +437,301 @@ class TestLsp < Minitest::Test
 
   # The cost of compiling a whole project for one open fragment, measured on Campfire when it is next to this
   # repo: the session with the fragment open minus the same session without it.
+  # A `model` file that nothing splices in and that is under no app: compiled on its own it was asked for a server
+  # name, which only an app has. It is told that it is in no app, and hover still answers.
+  def test_a_file_of_an_app_that_is_in_no_app_is_told_so
+    Dir.mktmpdir("axum_lsp") do |dir|
+      file = File.join(dir, "test.rbst")
+      File.write(file, "model :User do\nend\n")
+      uri = "file://#{file}"
+      frames = [
+        request(1, "initialize", processId: nil, rootUri: nil, capabilities: {}),
+        notification("initialized"),
+        notification("textDocument/didOpen", textDocument: { uri: uri, languageId: "ruby", version: 1, text: "model :User do\nend\n" }),
+        hover(2, uri, 0, 1)
+      ]
+      messages, = session(*frames)
+      found = messages.select { |m| m["method"] == "textDocument/publishDiagnostics" }.last.dig("params", "diagnostics")
+      assert_equal [2], found.map { |d| d["severity"] }
+      assert_match(/\Ano DSL declared for this file: `model` is a file of an axum app, and no folder above this one holds config\/application\.rb/, found[0]["message"])
+      assert_equal({ "line" => 0, "character" => 5 }, found[0].dig("range", "end"))
+      assert_match(/model/, hover_text(messages, 2))
+
+      # Under an app the file is the app's to check, and this warning is not for it.
+      FileUtils.mkdir_p(File.join(dir, "config"))
+      File.write(File.join(dir, "config", "application.rbst"), "server \"svc\", version: \"0.1.0\"\n")
+      messages, = session(*frames)
+      said = messages.select { |m| m["method"] == "textDocument/publishDiagnostics" }.flat_map { |m| m.dig("params", "diagnostics") }
+      assert_empty(said.select { |d| d["message"].start_with?("no DSL declared") })
+    end
+  end
+
+  def test_document_symbol_inlay_hints_code_actions_and_body_completion
+    src = <<~RB
+      server "svc", version: "0.1.0"
+      set :port, 8099
+
+      params :Greet do
+        field :who, :string, in: :query
+      end
+
+      def format_name(raw)
+        trimmed = raw.strip
+        trimmed
+      end
+
+      get "/hi", params: :Greet do
+        who = params[:who]
+        text(format_name(who))
+      end
+    RB
+    broken = src.sub("set :port", "set :prt")
+
+    Dir.mktmpdir("axum_lsp_tight") do |dir|
+      file = File.join(dir, "svc.rbst")
+      File.write(file, src)
+      uri = "file://#{file}"
+
+      messages, status, err = session(
+        request(1, "initialize", processId: nil, rootUri: nil, capabilities: {}),
+        notification("initialized"),
+        notification("textDocument/didOpen", textDocument: { uri: uri, languageId: "ruby", version: 1, text: broken }),
+        request(2, "textDocument/codeAction",
+                textDocument: { uri: uri },
+                range: { start: { line: 1, character: 0 }, end: { line: 1, character: 20 } },
+                context: { diagnostics: [] }),
+        notification("textDocument/didChange",
+                     textDocument: { uri: uri, version: 2 }, contentChanges: [{ text: src }]),
+        request(3, "textDocument/documentSymbol", textDocument: { uri: uri }),
+        request(4, "textDocument/inlayHint",
+                textDocument: { uri: uri },
+                range: { start: { line: 0, character: 0 }, end: { line: 20, character: 0 } }),
+        completion(5, uri, 13, 16), # inside body right after `params[:`
+        completion(6, uri, 14, 7),  # inside body before `format_name`
+        request(7, "textDocument/references",
+                textDocument: { uri: uri },
+                position: { line: 3, character: 8 }), # on :Greet in `params :Greet`
+        request(8, "shutdown"),
+        notification("exit")
+      )
+
+      assert status.success?, "server exited #{status.exitstatus}:\n#{err}"
+      assert_empty err, "stderr:\n#{err}"
+
+      # Quick fix replaces :prt with :port
+      actions = response(messages, 2)["result"]
+      refute_empty actions, "expected quick-fix codeAction for :prt"
+      fix = actions.first
+      assert_equal "quickfix", fix["kind"]
+      assert_includes fix["title"], ":port"
+      edit = fix.dig("edit", "changes", uri)&.first
+      assert_equal ":port", edit["newText"]
+
+      # Document symbols list server, params (+ field child), def, and route
+      symbols = response(messages, 3)["result"]
+      names = symbols.map { |s| s["name"] }
+      assert_includes names, "svc"
+      assert_includes names, "Greet"
+      assert_includes names, "format_name"
+      assert_includes names, "GET /hi"
+      greet = symbols.find { |s| s["name"] == "Greet" }
+      assert_equal ["who"], greet["children"].map { |c| c["name"] }
+
+      # Inlay hints show inferred types on def param and local assignments
+      hints = response(messages, 4)["result"]
+      labels = hints.map { |h| h["label"] }
+      assert_includes labels, ": String", "expected : String inlay hint, got #{hints.inspect}"
+
+      # Body completion offers params keys after params[: and defs/built-ins in body
+      param_labels = response(messages, 5).dig("result", "items").map { |i| i["label"] }
+      assert_includes param_labels, ":who"
+      body_labels = response(messages, 6).dig("result", "items").map { |i| i["label"] }
+      assert_includes body_labels, "format_name"
+      assert_includes body_labels, "text"
+
+      # References on :Greet finds the route's params: :Greet usage
+      refs = response(messages, 7)["result"]
+      assert(refs.any? { |r| r["uri"] == uri && r.dig("range", "start", "line") == 12 }, refs.inspect)
+    end
+  end
+
+  def test_body_completion_for_views_and_record_members
+    src = <<~RB
+      server "app", version: "0.1.0"
+      set :port, 8099
+      database :sqlite, path: "k.sqlite3"
+      table :rooms do
+        field :id, :i64
+        field :title, :string
+      end
+      record :Room do
+        field :id, :i64
+        field :title, :string
+      end
+      query :find_room, args: { id: :i64 }, returns: :Room?, sql: "SELECT id, title FROM rooms WHERE id = :id"
+      get "/r" do
+        room = find_room(id: 1)
+        if !room.nil?
+          t = room.title
+          render :show, locals: { title: t }
+        else
+          head :not_found
+        end
+      end
+    RB
+
+    Dir.mktmpdir("axum_lsp_body") do |dir|
+      write_project(dir, "app.rbst" => src, "views/show.html" => "<p>{{ title }}</p>\n", "views/index.html" => "<p>ok</p>\n")
+      file = File.join(dir, "app.rbst")
+      uri = "file://#{file}"
+
+      # Line 15: `    t = room.title` -> cursor right after `room.` (col 13)
+      # Line 16: `    render :show, ...` -> cursor right after `render :` (col 12)
+      messages, status, err = session(
+        request(1, "initialize", processId: nil, rootUri: nil, capabilities: {}),
+        notification("initialized"),
+        notification("textDocument/didOpen", textDocument: { uri: uri, languageId: "ruby", version: 1, text: src }),
+        completion(2, uri, 15, 13),
+        completion(3, uri, 16, 12),
+        request(4, "shutdown"),
+        notification("exit")
+      )
+
+      assert status.success?, "server exited #{status.exitstatus}:\n#{err}"
+      assert_empty err, "stderr:\n#{err}"
+      diags = messages.find { |m| m["method"] == "textDocument/publishDiagnostics" }.dig("params", "diagnostics")
+      assert_empty diags.select { |d| d["severity"] == 1 }, "fixture must compile cleanly: #{diags.inspect}"
+
+      member_labels = response(messages, 2).dig("result", "items").map { |i| i["label"] }
+      assert_includes member_labels, "title", "expected record field completion on room., got #{member_labels.inspect}"
+      assert_includes member_labels, "id"
+
+      view_labels = response(messages, 3).dig("result", "items").map { |i| i["label"] }
+      assert_includes view_labels, ":show"
+      assert_includes view_labels, ":index"
+    end
+  end
+
+  def test_r2r_lsp_routes_campfire_rbst_files_end_to_end
+    r2r_exe = File.expand_path("../../r2r-core/exe/r2r", __dir__)
+    campfire = File.expand_path("../../campfire_axum_dsl", __dir__)
+    skip "r2r or campfire_axum_dsl not beside axum_dsl" unless File.file?(r2r_exe) && File.file?(File.join(campfire, "config/application.rbst"))
+
+    model_path = File.join(campfire, "app/models/room.rbst")
+    routes_path = File.join(campfire, "config/routes.rbst")
+    model_text = File.read(model_path, encoding: "UTF-8")
+    routes_text = File.read(routes_path, encoding: "UTF-8").sub(/\A(#[^\n]*\n)*fragment do\b/, "\\1fragment dsl: :web do")
+    model_uri = "file://#{model_path}"
+    routes_uri = "file://#{routes_path}"
+
+    stdin, stdout, stderr, wait = Open3.popen3(RbConfig.ruby, r2r_exe, "lsp")
+    stdout.binmode
+    messages = []
+    read_one = lambda do
+      length = nil
+      while (line = stdout.gets("\n"))
+        line = line.chomp
+        break if line.empty? && length
+        next if line.empty?
+
+        length = Regexp.last_match(1).to_i if line =~ /\AContent-Length:\s*(\d+)/i
+      end
+      return nil unless length
+
+      JSON.parse(stdout.read(length).force_encoding(Encoding::UTF_8))
+    end
+    wait_for_id = lambda do |id|
+      until (hit = messages.find { |m| m["id"] == id })
+        msg = read_one.call or flunk("r2r lsp closed before answering id=#{id}; stderr=#{stderr.read}")
+        messages << msg
+      end
+      hit
+    end
+
+    stdin.write(request(1, "initialize", processId: nil, rootUri: "file://#{campfire}", capabilities: {}))
+    stdin.flush
+    wait_for_id.call(1)
+
+    stdin.write(notification("initialized"))
+    stdin.write(notification("textDocument/didOpen", textDocument: { uri: model_uri, languageId: "ruby", version: 1, text: model_text }))
+    stdin.write(notification("textDocument/didOpen", textDocument: { uri: routes_uri, languageId: "ruby", version: 1, text: routes_text }))
+    stdin.write(request(2, "textDocument/documentSymbol", textDocument: { uri: model_uri }))
+    stdin.write(request(3, "textDocument/documentSymbol", textDocument: { uri: routes_uri }))
+    stdin.flush
+
+    model_syms = wait_for_id.call(2)["result"]
+    routes_syms = wait_for_id.call(3)["result"]
+
+    stdin.write(request(4, "shutdown"))
+    stdin.write(notification("exit"))
+    stdin.flush
+    stdin.close
+    stdout.read
+    err = stderr.read
+    assert wait.value.success?, "r2r lsp exited #{wait.value.exitstatus}:\n#{err}"
+
+    refute_empty model_syms.to_a, "r2r lsp must route app/models/room.rbst to axum_dsl lsp (messages=#{messages.inspect})"
+    assert_equal "Room", model_syms.first["name"]
+
+    refute_empty routes_syms.to_a, "r2r lsp must route fragment dsl: :web routes.rbst to axum_dsl lsp"
+    assert_equal "fragment", routes_syms.first["name"]
+  end
+
   def test_a_campfire_fragment_compiles_from_its_root_and_the_cost_is_reported
     root = File.expand_path("../../campfire_axum_dsl", __dir__)
-    fragment = File.join(root, "controllers/rooms.axum.rb")
+    fragment = File.join(root, "app/controllers/rooms_controller.rbst")
+    routes = File.join(root, "config/routes.rbst")
     skip "no Campfire next to this repo" unless File.file?(fragment)
 
     text = File.read(fragment, encoding: "UTF-8")
     uri = "file://#{fragment}"
+    routes_text = File.read(routes, encoding: "UTF-8")
+    routes_uri = "file://#{routes}"
     init = request(1, "initialize", processId: nil, rootUri: nil, capabilities: {})
     started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     session(init, request(2, "shutdown"), notification("exit"))
     base = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
     started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-    messages, = session(init, notification("textDocument/didOpen", textDocument: { uri: uri, languageId: "ruby", version: 1, text: text }),
-                        request(2, "shutdown"), notification("exit"))
+    messages, status, err = session(
+      init,
+      notification("textDocument/didOpen", textDocument: { uri: uri, languageId: "ruby", version: 1, text: text }),
+      notification("textDocument/didOpen", textDocument: { uri: routes_uri, languageId: "ruby", version: 1, text: routes_text }),
+      request(2, "textDocument/documentSymbol", textDocument: { uri: uri }),
+      request(3, "textDocument/inlayHint", textDocument: { uri: uri },
+              range: { start: { line: 0, character: 0 }, end: { line: 60, character: 0 } }),
+      definition_at(4, uri, text, "before_action :set_room", 15),
+      definition_at(5, routes_uri, routes_text, 'controller: "Rooms", action: :show_at', 13),
+      definition_at(6, routes_uri, routes_text, 'controller: "Rooms", action: :show_at', 30),
+      request(7, "shutdown"),
+      notification("exit")
+    )
     with = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+    assert status.success?, "server exited #{status.exitstatus}:\n#{err}"
+    assert_empty err, "stderr:\n#{err}"
     puts format("\nLSP campfire fragment: open + compile from root = %.2f s (boot alone %.2f s)", with - base, base)
-    shown = messages.find { |m| m["method"] == "textDocument/publishDiagnostics" }.dig("params", "diagnostics")
-    refute(shown.any? { |d| d["message"].include?("takes its name from a file") }, shown.inspect)
+
+    shown = messages.find { |m| m["method"] == "textDocument/publishDiagnostics" && m.dig("params", "uri") == uri }.dig("params", "diagnostics")
+    errors = shown.select { |d| d["severity"] == 1 }
+    assert_empty errors, "unexpected errors on rooms_controller.rbst: #{errors.inspect}"
+
+    # Document outline finds controller + def set_room / show
+    outline = response(messages, 2)["result"]
+    ctrl = outline.find { |s| s["name"] == "controller" }
+    refute_nil ctrl, "expected controller root symbol in #{outline.inspect}"
+    child_names = ctrl["children"].map { |c| c["name"] }
+    assert_includes child_names, "set_room"
+    assert_includes child_names, "show"
+
+    # Inlay hints fire on locals in rooms_controller.rbst
+    hints = response(messages, 3)["result"]
+    refute_empty hints, "expected inlay hints in rooms_controller.rbst"
+
+    # Cross-.rbst definition works for before_action :set_room and routes.rbst controller:/action:
+    assert_equal File.realpath(fragment), File.realpath(definition_result(messages, 4)[:path])
+    assert_equal File.realpath(fragment), File.realpath(definition_result(messages, 5)[:path])
+    action_def = definition_result(messages, 6)
+    assert_equal File.realpath(fragment), File.realpath(action_def[:path])
+    assert_equal line_of(text, "def show_at"), action_def[:line]
   end
 
   private
@@ -591,6 +871,16 @@ class TestLspRoot < Minitest::Test
       AxumDsl::Lsp::Sources.with(File.join(dir, "app.axum.rb"), "server \"a\", version: \"0.1.0\"\n") do
         assert_nil roots.find(File.join(dir, "x.axum.rb")), "the unsaved root no longer splices x in"
       end
+    end
+  end
+
+  def test_rbst_roots_are_discovered
+    Dir.mktmpdir("axum_root_rbst") do |dir|
+      dir = File.realpath(dir)
+      project(dir, "app.rbst" => "application \"a\", version: \"0.1.0\" do\n  use_dsl \"lib/routes.rbst\"\nend\n",
+                   "lib/routes.rbst" => "fragment dsl: :web do\nend\n")
+      roots = finder
+      assert_equal File.join(dir, "app.rbst"), roots.find(File.join(dir, "lib/routes.rbst"))
     end
   end
 end

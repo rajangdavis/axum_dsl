@@ -1,7 +1,7 @@
 #!/bin/sh
 # The build-time query check: `axum_dsl schema-check` builds a service and runs it with --schema-check, which applies
 # the migrations to a fresh in-memory database and prepares every query, with no server and no database file.
-# A correct example (examples/notes.axum.rb) must pass; three small services must fail with the startup messages:
+# A correct example (examples/notes/config/application.rbst) must pass; three small services must fail with the startup messages:
 # a query that selects a column its record lacks, a record field its query does not select, and SQL that names a
 # column the table does not have (SQLite's own message). Exit zero only when every check passed. Needs ruby and cargo.
 # usage: sh test/e2e_schema_check.sh
@@ -25,12 +25,12 @@ failed=0
 
 # --- a correct example ------------------------------------------------------------------------------
 rc=0
-ruby "$exe" schema-check "$examples/notes.axum.rb" -o "$work/notes-out" >"$work/notes.log" 2>&1 || rc=$?
+ruby "$exe" schema-check "$examples/notes/config/application.rbst" -o "$work/notes-out" >"$work/notes.log" 2>&1 || rc=$?
 if [ "$rc" = 0 ] && grep -q '^schema-check: ok' "$work/notes.log"; then
 	passed=$((passed + 1))
-	echo "ok: examples/notes.axum.rb passes the schema check"
+	echo "ok: examples/notes/config/application.rbst passes the schema check"
 else
-	echo "FAIL: examples/notes.axum.rb did not pass the schema check (exit $rc):"
+	echo "FAIL: examples/notes/config/application.rbst did not pass the schema check (exit $rc):"
 	sed 's/^/      /' "$work/notes.log"
 	failed=$((failed + 1))
 fi

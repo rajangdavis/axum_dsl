@@ -1,17 +1,17 @@
 #!/bin/sh
-# L5 end to end for the axum service the DSL generates from examples/case.axum.rb, the example that
+# L5 end to end for the axum service the DSL generates from examples/case/config/application.rbst, the example that
 # loads a binding: start it, speak HTTP to it, and check that each route answers with what the Rust
-# crate behind examples/bindings/heck.rb computes. Before any HTTP it checks that the binding's
+# crate behind examples/case/bindings/heck.rb computes. Before any HTTP it checks that the binding's
 # `crate "heck", "0.5"` reached the emitted Cargo.toml, which is the only way this service names the
 # dependency. Exit zero only when every check passed. Needs curl or ruby.
 # usage: sh test/e2e_case.sh [CRATE_DIR]      (default /tmp/axum_dsl_case-out)
-# Build the crate first:  ruby exe/axum_dsl build examples/case.axum.rb -o /tmp/axum_dsl_case-out
+# Build the crate first:  ruby exe/axum_dsl build examples/case/config/application.rbst -o /tmp/axum_dsl_case-out
 set -eu
 
 dir=${1:-/tmp/axum_dsl_case-out}
 host=127.0.0.1
-port=8081        # examples/case.axum.rb: `set :port, 8081`
-name=caser  # examples/case.axum.rb: `server "caser"` names the crate, so names this binary
+port=8081        # examples/case/config/application.rbst: `set :port, 8081`
+name=caser  # examples/case/config/application.rbst: `server "caser"` names the crate, so names this binary
 base="http://$host:$port"
 repo=$(dirname "$0")/..
 
@@ -92,7 +92,7 @@ trap 'exit 129' HUP
 # a reason to test somebody else's service.
 if listening; then
 	echo "FAIL: something is already listening on $host:$port, so the service under test cannot bind it."
-	echo "      examples/case.axum.rb fixes the port with \`set :port, 8081\`, and this test has no other."
+	echo "      examples/case/config/application.rbst fixes the port with \`set :port, 8081\`, and this test has no other."
 	echo "      Nothing was started by this test. Stop what holds $host:$port and run it again."
 	exit 1
 fi

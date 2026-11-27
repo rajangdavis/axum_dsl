@@ -12,7 +12,8 @@ module AxumDsl
   # edge.
   module Lsp
     autoload :Sources, File.expand_path("lsp/sources", __dir__)
-    autoload :Position, File.expand_path("lsp/position", __dir__)
+    autoload :Memo, File.expand_path("lsp/memo", __dir__)
+    Position = R2rCore::Lsp::Position
     autoload :Spans, File.expand_path("lsp/spans", __dir__)
     autoload :Root, File.expand_path("lsp/root", __dir__)
     autoload :AxumSource, File.expand_path("lsp/axum_source", __dir__)
@@ -21,6 +22,9 @@ module AxumDsl
     autoload :Hover, File.expand_path("lsp/hover", __dir__)
     autoload :Definition, File.expand_path("lsp/definition", __dir__)
     autoload :Completion, File.expand_path("lsp/completion", __dir__)
+    autoload :Outline, File.expand_path("lsp/outline", __dir__)
+    autoload :InlayHints, File.expand_path("lsp/inlay_hints", __dir__)
+    autoload :CodeActions, File.expand_path("lsp/code_actions", __dir__)
     autoload :Server, File.expand_path("lsp/server", __dir__)
   end
 end

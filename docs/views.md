@@ -22,7 +22,7 @@ Every view the compiler read is an input of the compile, like a binding or a `ru
 names it, and the language server compiles the editor's buffer in place of the file on disk, as it does for every
 other input.
 
-`render` is a response helper beside `text`, `html`, `json`, `redirect` and `halt`, so it is the last expression
+`render` is a response helper beside `text`, `html`, `json`, `redirect_to` and `head`, so it is the last expression
 of a route or a filter body (or a branch of one):
 
 ```ruby
@@ -37,7 +37,7 @@ page is HTML, so a render answers through axum's `Html`, with `content-type: tex
 ### Layouts
 
 `set :layout, :app` gives every render in the file that layout; `render :x, layout: :other` names another for one
-render, and `layout: nil` opts out of the default for one render. The layout is a view like any other, and
+render, and `layout: false` opts out of the default for one render (as in Rails; `layout: nil` is refused with that hint). The layout is a view like any other, and
 `{{ yield }}` is where it writes the markup of the view it wraps:
 
 `set :turbo_frame_layout, :frame` is turbo-rails' `layout "turbo_rails/frame"` for a request with a `Turbo-Frame`
@@ -100,6 +100,26 @@ page: `{% content_for %}` inside a `{% for %}`, an `{% if %}` or another `{% con
 when the partial that holds it is called from one. Markers inside a region count toward the render's `locals:`
 like any other.
 
+### A page's title
+
+Rails' `<% provide :title, "Sign in" %>` in a page and `<%= yield :title %>` in the layout is a named region, so it is
+spelled with one:
+
+```html
+<!-- views/app.html -->
+<head><title>{{ yield :title }}</title></head>
+
+<!-- views/signin.html -->
+{% content_for :title %}Sign in{% endcontent_for %}
+
+<!-- a computed title: a local feeds the region -->
+{% content_for :title %}Edit settings for {{ room_name }}{% endcontent_for %}
+```
+
+The region is built like the rest of the page (a marker in it is escaped and counts as a local of the render). A page
+that fills no `:title` writes an empty `<title>`, as in Rails, so the compiler does not refuse it; a frame layout
+(`set :turbo_frame_layout`) drops the region with the others.
+
 ## The twelve markers
 
 | Marker | Is |
@@ -113,6 +133,7 @@ like any other.
 | `{% content_for :name %}…{% endcontent_for %}` | the region `name`: the text between the directives, written by the layout's `{{ yield :name }}` and not in place; legal at the top level of a page or a partial |
 | `{{ csrf_token }}` | the CSRF token `use_layer :csrf` put on the request, for a form's hidden `authenticity_token` |
 | `{{ asset_path "campfire.css" }}` | the fingerprinted URL of a file under a `static ... digest: true` mount |
+| `{{ image_tag "person-add.svg", size: 20, class: "colorize--black", aria: { hidden: "true" } }}` | Rails' `image_tag` of a file under the digest mount, written at compile time as the bytes Rails writes: the options in the order given (`aria:`/`data:` hashes become `aria-hidden="true"` in place, `_` becoming `-`), then `src`, then the `width`/`height` of `size:` (`20` or `"20x30"`), closed with ` />`, values escaped as Rails escapes them. Options: `size`, `alt`, `class`, `id`, `title`, `style`, `role`, `loading`, `decoding`, `width`, `height`, `hidden`, `aria`, `data`; values are double-quoted strings or integers, `hidden` takes `true` and writes `hidden="hidden"` (a dynamic `src` stays raw HTML), and a space goes before the `}` that closes a hash so it is not read as the marker's `}}`. The file is checked as `asset_path` checks it |
 | `{{ rails_signed_id user_id, purpose: "user/avatar", secret: :secret_key }}` | the Rails 8 signed id (`record.signed_id(purpose:)`) of an integer local, or of an integer field of a loop variable (`boost.booster_id`): the token `rails_signed_id_for` writes, for a value only known inside a partial or a loop; `secret:` names a required string setting (see [Body language](body-language.md)) |
 | `{{ rails_signed_global_id "User", user.id, app: "campfire", purpose: "attachable", secret: :secret_key }}` | `record.attachable_sgid`: the SignedGlobalID token (purpose `attachable` by default) an Action Text mention attachment or a `<lexxy-prompt-item>` carries, for an integer local or loop-variable field; `model:` and `app:` are string literals |
 | `{{ active_storage_blob_id blob_id, secret: :secret_key }}` | `blob.signed_id`: the token of a blob in an Active Storage URL (ActiveStorage.verifier: SHA1, padded base64, purpose `blob_id`), of an integer local or loop variable field |
@@ -123,6 +144,8 @@ like any other.
 | `{{ partial :name, key: value }}` | another view file, read at compile time and inlined here (see [Partials](#partials)) |
 | `{% for x in xs %}…{% endfor %}` | the text between the two directives, once for each element of the list `xs` (see [Loops](#loops)) |
 | `{% if name %}…{% else %}…{% endif %}` | one of two branches, chosen by the bool or nil-able `name`; `{% else %}` is optional (see [Conditionals](#conditionals)) |
+| `{% link_to "/path/{{ id }}", class: "btn", data: { turbo_frame: "x" } %}…{% endlink_to %}` | Rails'"'"' `link_to` as text written at compile time: `<a class="btn" data-turbo-frame="x" href="/path/5">…</a>`, the options in the order given and `href` last, values escaped as `image_tag` escapes them, a `{{ }}` marker in a value read as an ordinary escaped local. Options: `class`, `id`, `title`, `style`, `role`, `target`, `rel`, `tabindex`, `name`, `hidden: true`, `aria`, `data`; one line per directive |
+| `{% form_with url: "/messages", method: "post", class: "x", multipart: true, accept_charset: "UTF-8", data: { controller: "y" } %}…{% endform_with %}` | Rails'"'"' `form_with` open tag, no hidden fields: `<form action="/messages" method="post" class="x" enctype="multipart/form-data" accept-charset="UTF-8" data-controller="y">…</form>`, attributes in the order given (`url:` is `action`, `multipart: true` is `enctype`); `method:` is `post`, `get` or `dialog` only, and a `patch`, `put` or `delete` is written with `method: "post"` and a hand-written `<input type="hidden" name="_method" value="patch">`. The same options as `link_to` besides `url`, `method`, `multipart`, `accept_charset` |
 
 `|raw`, `|sanitize` and `|editable` are filters on the first marker, not separate directives. Whitespace inside a marker is optional
 (`{{name}}` is `{{ name }}`), and there are no other forms: no expressions
@@ -163,8 +186,8 @@ far-future header safe, so set that header in front of the service; a `static` m
 option of its own.
 
 
-`examples/assets.axum.rb` is the worked example: `static "/assets", dir: "fingerprints", digest: true` and
-`{{ asset_path "campfire.css" }}` in `asset_views/fingerprints.html`. `test/e2e_assets.sh` fetches the URL
+`examples/assets/config/application.rbst` is the worked example: `static "/assets", dir: "fingerprints", digest: true` and
+`{{ asset_path "campfire.css" }}` in `examples/assets/app/views/fingerprints.html`. `test/e2e_assets.sh` fetches the URL
 the page names and compares the bytes, and `test/test_assets.rb` pins the emitted names and the refusals.
 
 ## Partials
@@ -363,7 +386,8 @@ end
 A `view_local` is a named value a view may read. Its block is lowered like a route body, in the route that
 renders: it may call `current(:x)`, `setting`, queries and defs, but it does not see the route's
 local variables (a def's rule). It is computed only by a render whose view reads the name, once, ahead of the
-markup (`let __vl_vapid_key = ...;`); a `view_local` no view reads adds nothing to the crate. A local variable
+markup (`let __vl_vapid_key = ...;`); a `view_local` no view reads adds nothing to the crate. A layout may read one too (`view_local :account_css do account_custom_styles end`,
+`{{ account_css }}`): a layout helper, run only by a render whose layout writes it. A local variable
 binds exactly as `locals: { name: name }` does, so the generated Rust is the explicit form's.
 
 A **`page_locals`** block declares a set of those values at once, scoped to the controller (or the service)
@@ -417,7 +441,7 @@ A controller's `layout_locals` wins over a top-level one; explicit `locals:` win
 
 A name no source gives is refused with the view, the line and the name, and says where to declare it. A name
 that is both a local variable of the route and a `view_local` is **ambiguous** and refused, unless `locals:` names
-it (an explicit key wins and nothing else is consulted). `render_string` still takes only `locals:`.
+it (an explicit key wins and nothing else is consulted). `render_to_string` still takes only `locals:`.
 
 To see where each value comes from, the compiler prints a notice `N-VIEW-LOCALS` at each render that bound a
 name implicitly, such as `views/account.html reads user_name (local variable), vapid_key (view_local, line 3);
@@ -507,12 +531,12 @@ gives is refused as a missing local is, with a note that the record has no such 
 
 `from:` takes one expression whose type is a record; it is evaluated once (a local variable is read where it is,
 any other expression is bound first). A value of another type is refused, and so is `from:` on a view that reads
-no names. `render` and `render_string` take it; `redirect`, `head` and the other responses do not.
+no names. `render` and `render_to_string` take it; `redirect_to`, `head` and the other responses do not.
 
 ## Locales
 
 Rails' i18n, opt-in. A service that has no locale files and never calls `t` emits nothing of it: no runtime
-function, no extra extractor, byte-for-byte the crate it was before. `examples/locales.axum.rb` shows the shape.
+function, no extra extractor, byte-for-byte the crate it was before. `examples/locales/config/application.rbst` shows the shape.
 
 The texts are YAML files in `config/locales/*.yml` beside the DSL file (`set :locales, "folder"` names another
 folder, as `set :views` does), one top-level key per locale and nested keys below it, as Rails' are:
@@ -574,7 +598,7 @@ for Trix); the compiler emits the helper and the `ammonia` dependency only into 
 value written with `|raw` is the route's own responsibility: a route that puts request data into a `|raw` value
 without escaping it first hands the browser a tag of the visitor's choosing. `{{ name }}` and `h(name)` stay
 exactly each other; the sanitiser does not replace them, and a value that is not a string is refused where
-`|sanitize` reads it. `examples/views.axum.rb` shows the shape that is right: the route escapes each value with
+`|sanitize` reads it. `examples/views/config/application.rbst` shows the shape that is right: the route escapes each value with
 `h(...)` as it builds the fragment, and the page writes that fragment as markup.
 
 ### Declared sanitizers
@@ -697,6 +721,9 @@ Each of these is refused by name and pinned by a fixture under `test/refusals/`:
   an `{% elsif %}`, a condition that is an expression or a negation (the one comparison is `a == b` between two
   names), an `a == b` whose sides are not two names of one type (`i64`, `string` or `bool`), and a condition that
   is not a bool or a nil-able value;
+- `{% link_to %}` or `{% form_with %}` that is never closed, stray (`{% endlink_to %}`, `{% endform_with %}`), closed by the other
+  one's end or across a `{% for %}`/`{% if %}`, with an option it does not take, a repeated option, a `link_to` without a
+  double-quoted path first, and a `form_with` `method:` that is not `post`, `get` or `dialog`;
 - `{% raw %}` with no `{% endraw %}`, and `{% endraw %}` with no `{% raw %}`;
 - `{{ yield }}` in a view rendered with no layout, and a layout that writes no `{{ yield }}`;
 - `{{ yield :name }}` outside a layout (no layout, in the page, in a partial) or with a filter or a non-symbol;
@@ -718,10 +745,10 @@ Each of these is refused by name and pinned by a fixture under `test/refusals/`:
 
 ## The example
 
-`examples/views.axum.rb` exercises the whole surface: a signup form whose GET renders it, whose good POST
+`examples/views/config/application.rbst` exercises the whole surface: a signup form whose GET renders it, whose good POST
 renders a thanks page inside the layout and whose bad POST re-renders the form with `errors[:name]`; the form's
 two fields come from `views/form_field.html` through `{{ partial :form_field, ... }}`, with different arguments per call;
-a `{% raw %}` block and one `|raw` use; `layout: nil` and a second layout (`layout: :plain`). `make e2e-views`
+a `{% raw %}` block and one `|raw` use; `layout: false` and a second layout (`layout: :plain`). `make e2e-views`
 builds it and `test/e2e_views.sh` drives it over HTTP: the form, the partial's two fields, the re-rendered form
 with the check's message, the escaped name, the raw region byte for byte, the `|raw` fragment as markup, the
 conditional markup present in one request and absent in the other, the sanitised Action Text body whose

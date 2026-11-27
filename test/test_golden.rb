@@ -15,7 +15,7 @@
 #   GOLDEN_UPDATE=1 ruby -Ilib test/test_golden.rb  # rewrite the goldens (human only)
 #
 # Each example is read at its repo-relative path, because the emitter bakes that path into the
-# generated arithmetic for a checked operation (for example "examples/add.axum.rb:11:9"). Reading it
+# generated arithmetic for a checked operation (for example "examples/add/config/application.rbst:11:9"). Reading it
 # from the repo root keeps the goldens stable whatever the working tree's absolute path is.
 require "minitest/autorun"
 require "axum_dsl"
@@ -43,7 +43,7 @@ class TestGolden < Minitest::Test
     update = ENV["GOLDEN_UPDATE"]
     changed = []
     GOLDEN.each do |example, files|
-      src = "examples/#{example}.axum.rb"
+      src = example == "split" ? "examples/split/split.axum.rb" : "examples/#{example}/config/application.rbst"
       emitted = Dir.chdir(ROOT) { AxumDsl::Emit.files(AxumDsl.read(src), src) }
       files.each do |in_crate, golden|
         got = emitted.fetch(in_crate)
@@ -65,7 +65,7 @@ class TestGolden < Minitest::Test
 
   def test_every_example_has_a_golden
     GOLDEN.each do |example, files|
-      src = "examples/#{example}.axum.rb"
+      src = example == "split" ? "examples/split/split.axum.rb" : "examples/#{example}/config/application.rbst"
       assert File.file?(File.join(ROOT, src)), "golden names #{src}, which is not in the tree"
       files.each_value do |golden|
         path = File.join(GOLDEN_DIR, golden)

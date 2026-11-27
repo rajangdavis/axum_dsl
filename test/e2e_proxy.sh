@@ -1,16 +1,16 @@
 #!/bin/sh
-# L5 end to end for the axum service the DSL generates from examples/proxy.axum.rb: start it, send
+# L5 end to end for the axum service the DSL generates from examples/proxy/config/application.rbst: start it, send
 # requests with and without an X-Forwarded-For header, and check which address the trace layer's log
 # line names. `use_layer :trace, forwarded: true` installs a subscriber, so the log is the server's own
 # output ($log below). Exit zero only when every check passed. Needs curl or ruby.
 # usage: sh test/e2e_proxy.sh [CRATE_DIR]      (default /tmp/axum_dsl_proxy-out)
-# Build the crate first:  ruby exe/axum_dsl build examples/proxy.axum.rb -o /tmp/axum_dsl_proxy-out
+# Build the crate first:  ruby exe/axum_dsl build examples/proxy/config/application.rbst -o /tmp/axum_dsl_proxy-out
 set -eu
 
 dir=${1:-/tmp/axum_dsl_proxy-out}
 host=127.0.0.1
-port=8095       # examples/proxy.axum.rb: `set :port, 8095` (add 8080, views 8091, validate 8093, assets 8097)
-name=proxy      # examples/proxy.axum.rb: `server "proxy"` names the crate, so names this binary
+port=8095       # examples/proxy/config/application.rbst: `set :port, 8095` (add 8080, views 8091, validate 8093, assets 8097)
+name=proxy      # examples/proxy/config/application.rbst: `server "proxy"` names the crate, so names this binary
 base="http://$host:$port"
 
 fail() { echo "FAIL: $1"; exit 1; }
@@ -102,7 +102,7 @@ trap 'exit 129' HUP
 # a reason to test somebody else's service.
 if listening; then
 	echo "FAIL: something is already listening on $host:$port, so the service under test cannot bind it."
-	echo "      examples/proxy.axum.rb fixes the port with \`set :port, 8095\`, and this test has no other."
+	echo "      examples/proxy/config/application.rbst fixes the port with \`set :port, 8095\`, and this test has no other."
 	echo "      Nothing was started by this test. Stop what holds $host:$port and run it again."
 	exit 1
 fi

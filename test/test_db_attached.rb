@@ -68,11 +68,11 @@ class TestDbAttached < Minitest::Test
       end
 
       query :without_avatar, args: {}, returns: :i64 do
-        where_not(attached(:avatar)).count
+        where.not(attached(:avatar)).count
       end
 
       query :avatar_files, args: { id: :i64 }, returns: :i64 do
-        left_joins(:avatar_blob).where(id: arg(:id)).where_not(avatar_attachment: { blob_id: 0 }).count
+        left_joins(:avatar_blob).where(id: arg(:id)).where.not(avatar_attachment: { blob_id: 0 }).count
       end
     end
   RB
@@ -254,6 +254,112 @@ class TestDbAttached < Minitest::Test
     end
   end
 
+  # --- purge -------------------------------------------------------------------------------------------------------------
+
+  # The setting and the :Form params are declared by every variant, so a route reads them (no purge needs the upload itself).
+  READS_DECLARED = <<~RB
+    patch "/users/:id", params: :Form do
+      text(setting(:storage) + params[:id].to_s + params[:avatar].nil?.to_s)
+    end
+  RB
+
+  PURGE = <<~RB
+    delete "/users/:id", params: :Id do
+      transaction do
+        purge(:avatar, params[:id])
+      end
+      text("x")
+    end
+  RB
+  PURGE_ROUTES = PURGE + READS_DECLARED
+
+  VARIANT_TABLE = <<~RB
+    table :active_storage_variant_records do
+      field :id, :i64
+      field :blob_id, :i64
+      field :variation_digest, :string
+    end
+  RB
+
+  VARIANT_MODEL = <<~RB
+    model :VariantRecord, table: :active_storage_variant_records do
+    end
+  RB
+
+  OWNER_BLOB = "SELECT blob_id FROM active_storage_attachments WHERE record_type = 'User' AND record_id = :user_id AND name = 'avatar'"
+  VARIANT_IDS = "SELECT id FROM active_storage_variant_records WHERE blob_id IN (#{OWNER_BLOB})"
+  VARIANT_IMAGES = "record_type = 'ActiveStorage::VariantRecord' AND record_id IN (#{VARIANT_IDS})"
+
+  # Children before parents (foreign keys are on): the ids are read, the rows that name the blobs go, then the blobs.
+  PURGE_ORDER = %w[touch_user_avatar purge_user_avatar_variant_blob_ids purge_user_avatar_blob_ids purge_user_avatar_variant_images purge_user_avatar_variants
+                   purge_user_avatar_variant_blobs detach_user_avatar purge_user_avatar_blob].freeze
+
+  def with_variants(routes)
+    source(routes: routes, models: MODELS + VARIANT_MODEL).sub(TABLES, TABLES + VARIANT_TABLE)
+  end
+
+  def test_purge_runs_the_touch_the_variants_the_blob_and_the_detach_in_that_order
+    rs = nil
+    read(with_variants(PURGE_ROUTES)) do |ir, file|
+      sql = ->(name) { ir["queries"].find { |q| q["name"] == name }["sql"] }
+      # The blob ids are read first (the attachments that name them go before the blobs: SQLite enforces the foreign keys).
+      assert_equal "SELECT COALESCE(group_concat(blob_id), '') FROM active_storage_attachments WHERE #{VARIANT_IMAGES}", sql.("purge_user_avatar_variant_blob_ids")
+      assert_equal "SELECT COALESCE(group_concat(blob_id), '') FROM active_storage_attachments WHERE record_type = 'User' AND record_id = :user_id AND name = 'avatar'",
+                   sql.("purge_user_avatar_blob_ids")
+      assert_equal "DELETE FROM active_storage_attachments WHERE #{VARIANT_IMAGES}", sql.("purge_user_avatar_variant_images")
+      assert_equal "DELETE FROM active_storage_variant_records WHERE blob_id IN (#{OWNER_BLOB})", sql.("purge_user_avatar_variants")
+      assert_equal %w[ids], ir["queries"].find { |q| q["name"] == "purge_user_avatar_variant_blobs" }["args"].map(&:first)
+      assert_equal %w[ids], ir["queries"].find { |q| q["name"] == "purge_user_avatar_blob" }["args"].map(&:first)
+      assert_includes sql.("purge_user_avatar_blob"), "DELETE FROM active_storage_blobs WHERE id IN"
+      rs = AxumDsl::Emit.files(ir, file)["src/main.rs"]
+      names = ir["queries"].map { |q| q["name"] }
+      refute_includes names, "insert_user_avatar_blob", "attach is not called, so its statements are not emitted"
+    end
+    order = PURGE_ORDER
+    at = order.map { |n| rs.index("query_#{n}_on(__tx,") }
+    refute_includes at, nil
+    assert_equal at.sort, at
+    assert_includes rs, "let __ids_purge_user_avatar_blob_ids = query_purge_user_avatar_blob_ids_on(__tx,"
+    assert_includes rs, "query_purge_user_avatar_blob_on(__tx, __ids_purge_user_avatar_blob_ids.clone())"
+  end
+
+  def test_the_notice_lists_the_purge_statements
+    AxumDsl::Notify.reset!
+    read(with_variants(PURGE_ROUTES)) { |_ir, _file| }
+    message = AxumDsl::Notify.notes.find { |n| n.code == "N-ATTACHED" }.message
+    assert_includes message, "`purge(:avatar, user_id)` runs these in this order"
+    assert_includes message, "1. touch_user_avatar: "
+    assert_includes message, "7. detach_user_avatar: "
+    assert_includes message, "8. purge_user_avatar_blob: "
+  end
+
+  def test_without_a_variant_model_purge_deletes_the_blob_and_the_attachment_only
+    read(source(routes: PURGE_ROUTES)) do |ir, _file|
+      names = ir["queries"].map { |q| q["name"] }
+      assert_equal %w[touch_user_avatar purge_user_avatar_blob_ids detach_user_avatar purge_user_avatar_blob], names.grep(/\Apurge_user_avatar|touch_user_avatar|detach_user_avatar/).sort_by { |n| %w[touch_user_avatar purge_user_avatar_blob_ids detach_user_avatar purge_user_avatar_blob].index(n) }
+      refute_includes names, "purge_user_avatar_variants"
+    end
+  end
+
+  def test_replace_purge_runs_the_purge_where_the_detach_ran_without_the_touch_then_the_new_blob
+    routes = REPLACE.sub("attach(:avatar, params[:id], stored)", "attach(:avatar, params[:id], stored, replace: :purge)")
+    rs = rust(with_variants(routes))
+    order = PURGE_ORDER[1..] + %w[insert_user_avatar_blob attach_user_avatar touch_user_avatar]
+    at = order.map { |n| rs.index("query_#{n}_on(__tx,") }
+    refute_includes at, nil
+    assert_equal at.sort, at
+    assert_includes rs, "if let Some(__stored) = &stored {"
+  end
+
+  def test_a_plain_attach_keeps_detaching_only
+    rs = rust(with_variants(REPLACE))
+    refute_includes rs, "query_purge_user_avatar_blob_on"
+  end
+
+  def test_an_unknown_attachment_name_in_purge_gets_a_hint
+    refused(source(routes: PURGE_ROUTES.sub("purge(:avatar", "purge(:avatr")), "no model declares `has_one_attached :avatr` (declared: :avatar)")
+  end
+
   # --- refusals --------------------------------------------------------------------------------------------------------
 
   def test_attach_outside_a_transaction_is_refused
@@ -271,9 +377,21 @@ class TestDbAttached < Minitest::Test
     refused(source(routes: routes), "takes the file `upload&.store_file(setting(:storage))` gives")
   end
 
-  def test_attach_takes_fresh_as_its_only_keyword
+  def test_attach_takes_fresh_and_replace_purge_as_its_keywords
+    routes = REPLACE.sub("attach(:avatar, params[:id], stored)", "attach(:avatar, params[:id], stored, keep: true)")
+    refused(source(routes: routes), "attach takes `fresh: true` or `fresh: false`, or `replace: :purge`, as its keywords")
     routes = REPLACE.sub("attach(:avatar, params[:id], stored)", "attach(:avatar, params[:id], stored, replace: true)")
-    refused(source(routes: routes), "attach takes `fresh: true` or `fresh: false` as its only keyword")
+    refused(source(routes: routes), "attach takes `replace: :purge`")
+  end
+
+  def test_replace_purge_and_fresh_exclude_each_other
+    routes = REPLACE.sub("attach(:avatar, params[:id], stored)", "attach(:avatar, params[:id], stored, fresh: true, replace: :purge)")
+    refused(source(routes: routes), "purges the old attachment, which `fresh: true` has none of")
+  end
+
+  def test_purge_outside_a_transaction_is_refused
+    routes = %(delete "/users/:id", params: :Id do\n  purge(:avatar, params[:id])\n  text("x")\nend\n) + READS_DECLARED
+    refused(source(routes: routes), "purge(:avatar) runs 4 statements that must stand or fall together, so it is called inside a transaction")
   end
 
   def test_the_models_that_own_active_storages_tables_are_needed

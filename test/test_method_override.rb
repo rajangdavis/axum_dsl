@@ -71,4 +71,16 @@ class TestMethodOverride < Minitest::Test
     error = assert_raises(AxumDsl::CompileError) { compile_files("use_layer :method_override\nuse_layer :method_override\n") }
     assert_includes error.message, "duplicate `use_layer :method_override`"
   end
+
+  def test_with_format_extension_shares_one_outer_wrapper_router
+    main = main(<<~RB)
+      use_layer :format_extension
+      use_layer :method_override
+      delete "/notes" do
+        text("gone")
+      end
+    RB
+    assert_includes main, "let router = axum::Router::new().fallback_service(router).layer(axum::middleware::from_fn(axum_dsl_format_extension)).layer(axum::middleware::from_fn(axum_dsl_method_override));"
+    assert_equal 1, main.scan("fallback_service(router)").size
+  end
 end

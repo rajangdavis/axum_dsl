@@ -2,7 +2,7 @@
 
 # Action Cable broadcasts (docs/cable.md), asserted on the emitted Rust and on the refusals: a channel's callbacks
 # (`stream_from`, `stream_for`, `after_subscribe`, `on_unsubscribe`, `perform`), the three broadcast calls and
-# `render_string`. No cargo and no socket; test/e2e_cable.sh drives the running service and checks the frames.
+# `render_to_string`. No cargo and no socket; test/e2e_cable.sh drives the running service and checks the frames.
 #
 #   ruby -Ilib test/test_cable_broadcast.rb
 require "minitest/autorun"
@@ -82,7 +82,7 @@ class TestCableBroadcast < Minitest::Test
         stream_from { |user| "notices_for_\#{user}" }
       end
     RB
-    assert_includes rust, "async fn axum_dsl_cable_0_stream_from(user: String) -> Result<String, String> {"
+    assert_includes rust, "async fn axum_dsl_cable_0_stream_from(user: String) -> Result<String, AppError> {"
     assert_includes rust, "streams.push(axum_dsl_cable_0_stream_from(__user.clone()).await.ok()?);"
   end
 
@@ -92,7 +92,7 @@ class TestCableBroadcast < Minitest::Test
         stream_for { |room_id| "room-\#{room_id}" }
       end
     RB
-    assert_includes rust, "async fn axum_dsl_cable_0_stream_for(room_id: i64) -> Result<String, String> {"
+    assert_includes rust, "async fn axum_dsl_cable_0_stream_for(room_id: i64) -> Result<String, AppError> {"
     assert_includes rust, 'let broadcasting = format!("{}:{}", "typing_notifications", axum_dsl_cable_0_stream_for(room_id).await.ok()?);'
     assert_includes rust, "streams.push(broadcasting.clone());"
   end
@@ -113,7 +113,7 @@ class TestCableBroadcast < Minitest::Test
         end
       end
     RB
-    assert_includes rust, "async fn axum_dsl_cable_0_perform_speak(user: String, __stream_for: &str) -> Result<(), String> {"
+    assert_includes rust, "async fn axum_dsl_cable_0_perform_speak(user: String, __stream_for: &str) -> Result<(), AppError> {"
     assert_includes rust, "let _ = axum_dsl_cable_0_perform_speak(__user.clone(), &broadcasting).await;"
     assert_includes rust, '("ChatChannel", "speak") => {'
     assert_includes rust, "let _ = axum_dsl_cable_0_after_subscribe(__user.clone()).await;"
@@ -137,8 +137,8 @@ class TestCableBroadcast < Minitest::Test
         on_unsubscribe { |user, room_id| broadcast("gone", "user" => user.id, "room" => room_id) }
       end
     RB
-    assert_includes rust, "async fn axum_dsl_cable_0_stream_for(room: Room) -> Result<String, String> {"
-    assert_includes rust, "async fn axum_dsl_cable_0_on_unsubscribe(user: User, room_id: i64) -> Result<(), String> {"
+    assert_includes rust, "async fn axum_dsl_cable_0_stream_for(room: Room) -> Result<String, AppError> {"
+    assert_includes rust, "async fn axum_dsl_cable_0_on_unsubscribe(user: User, room_id: i64) -> Result<(), AppError> {"
     assert_includes rust, "let room = match query_room_for_user(room_id, user_id).await {"
     assert_includes rust, 'format!("{}:{}", "room", axum_dsl_cable_0_stream_for(room.clone()).await.ok()?)'
     assert_includes rust, "let _ = axum_dsl_cable_0_on_unsubscribe(__user.clone(), room_id).await;"
@@ -179,7 +179,7 @@ class TestCableBroadcast < Minitest::Test
   def test_broadcast_turbo_builds_the_tag_with_an_escaped_target_and_a_template
     rust = compile(<<~RB + cable('channel "BoardChannel", signed_stream: :secret_key'), views: NOTE)
       get "/n" do
-        broadcast_turbo("board", :messages, action: :append, target: "notes", html: render_string(:note, locals: { text: "hi" }), maintain_scroll: true)
+        broadcast_turbo("board", :messages, action: :append, target: "notes", html: render_to_string(:note, locals: { text: "hi" }), maintain_scroll: true)
         "sent"
       end
     RB
@@ -198,6 +198,63 @@ class TestCableBroadcast < Minitest::Test
       end
     RB
     assert_includes rust, 'axum_dsl_cable_broadcast_turbo(&["board"], "remove", "note_1", None, false);'
+  end
+
+  # A model `def` may broadcast and render: it is expanded inline in the route that calls it, so the broadcast runs
+  # in request context. Rails calls Message#broadcast_create from the controller, after the create has committed.
+  def test_a_def_broadcasts_and_renders_where_a_route_calls_it
+    rust = compile(<<~RB + cable('channel "BoardChannel", signed_stream: :secret_key'), views: NOTE)
+      def broadcast_note(text)
+        broadcast_turbo("board", :messages, action: :append, target: "notes", html: render_to_string(:note, locals: { text: text }))
+      end
+      get "/n" do
+        broadcast_note("hi")
+        "sent"
+      end
+    RB
+    assert_includes rust, 'axum_dsl_cable_broadcast_turbo(&["board", "messages"], "append", "notes", Some('
+  end
+
+  def test_a_broadcast_inside_a_transaction_is_refused
+    msg = refusal(<<~RB + cable('channel "HeartbeatChannel"'), head: MEMBER_HEAD)
+      execute :add_room, args: { id: :i64 }, sql: "INSERT INTO rooms (id) VALUES (:id)"
+      get "/n" do
+        transaction do
+          broadcast "reads", "a" => 1
+          add_room(id: 1)
+        end
+        "sent"
+      end
+    RB
+    assert_includes msg, "cannot stand inside a `transaction` block"
+  end
+
+  def test_a_def_that_broadcasts_cannot_read_the_request
+    body = <<~RB + cable('channel "HeartbeatChannel"')
+      def broadcast_note
+        broadcast "reads", "url" => request_base_url
+      end
+      get "/n" do
+        broadcast_note
+        "sent"
+      end
+    RB
+    msg = refusal(body)
+    assert_includes msg, "request_base_url"
+    assert_includes msg, "pass it to the def as an argument"
+  end
+
+  def test_a_def_that_broadcasts_takes_the_request_value_as_an_argument
+    rust = compile(<<~RB + cable('channel "HeartbeatChannel"'))
+      def broadcast_note(base_url)
+        broadcast "reads", "url" => base_url
+      end
+      get "/n" do
+        broadcast_note(request_base_url)
+        "sent"
+      end
+    RB
+    assert_includes rust, "axum_dsl_request_base_url"
   end
 
   # A record with the fields a Global ID names, and a route that reads one, for `broadcast_<action>_to` with a record.
@@ -224,9 +281,9 @@ class TestCableBroadcast < Minitest::Test
     <<~RB
       get "/n" do
         seen = room_for_user(id: 1, user_id: 1)
-        return halt(404, "") if seen.nil?
+        return render plain: "", status: :not_found if seen.nil?
         room = room_class_for_user(id: 1)
-        return halt(404, "") if room.nil?
+        return render plain: "", status: :not_found if room.nil?
         #{call}
         "sent"
       end
@@ -243,9 +300,9 @@ class TestCableBroadcast < Minitest::Test
   end
 
   def test_broadcast_append_to_a_record_with_html_lowers_as_the_spelled_out_broadcast_turbo
-    sugar = compile(ROOM_CLASS + room_route('broadcast_append_to room, :messages, target: "notes", html: render_string(:note, locals: { text: "hi" }), maintain_scroll: true, app: "campfire"') + room_cable,
+    sugar = compile(ROOM_CLASS + room_route('broadcast_append_to room, :messages, target: "notes", html: render_to_string(:note, locals: { text: "hi" }), maintain_scroll: true, app: "campfire"') + room_cable,
                     head: MEMBER_HEAD, views: NOTE)
-    spelled = compile(ROOM_CLASS + room_route('broadcast_turbo(global_id_param(room.class_name, room.id, app: "campfire"), :messages, action: :append, target: "notes", html: render_string(:note, locals: { text: "hi" }), maintain_scroll: true)') + room_cable,
+    spelled = compile(ROOM_CLASS + room_route('broadcast_turbo(global_id_param(room.class_name, room.id, app: "campfire"), :messages, action: :append, target: "notes", html: render_to_string(:note, locals: { text: "hi" }), maintain_scroll: true)') + room_cable,
                       head: MEMBER_HEAD, views: NOTE)
     assert_same_rust spelled, sugar
     assert_includes sugar, '"append", "notes", Some('
@@ -253,15 +310,20 @@ class TestCableBroadcast < Minitest::Test
 
   def test_a_string_streamable_is_what_broadcast_turbo_takes_unchanged
     body = ->(call) { "get \"/n\" do\n  #{call}\n  \"sent\"\nend\n" + cable('channel "BoardChannel", signed_stream: :secret_key') }
-    sugar = compile(body.call('broadcast_update_to "board", :messages, target: "notes", html: render_string(:note, locals: { text: "hi" })'), views: NOTE)
-    spelled = compile(body.call('broadcast_turbo("board", :messages, action: :update, target: "notes", html: render_string(:note, locals: { text: "hi" }))'), views: NOTE)
+    sugar = compile(body.call('broadcast_update_to "board", :messages, target: "notes", html: render_to_string(:note, locals: { text: "hi" })'), views: NOTE)
+    spelled = compile(body.call('broadcast_turbo("board", :messages, action: :update, target: "notes", html: render_to_string(:note, locals: { text: "hi" }))'), views: NOTE)
     assert_same_rust spelled, sugar
   end
 
-  def test_render_string_follows_the_locals_rule_of_render
+  def test_render_string_is_refused_for_render_to_string
+    message = refusal("get \"/n\" do\n  broadcast_turbo(\"board\", action: :append, target: \"notes\", html: render_string(:note, locals: { text: \"hi\" }))\n  \"sent\"\nend\n" + cable("channel \"BoardChannel\", signed_stream: :secret_key"), views: NOTE)
+    assert_includes message, "`render_string` is now `render_to_string` (Rails' name)"
+  end
+
+  def test_render_to_string_follows_the_locals_rule_of_render
     message = refusal(<<~RB + cable('channel "HeartbeatChannel"'), views: NOTE)
       get "/n" do
-        broadcast_turbo("board", action: :append, target: "notes", html: render_string(:note))
+        broadcast_turbo("board", action: :append, target: "notes", html: render_to_string(:note))
         "sent"
       end
     RB
@@ -320,7 +382,7 @@ class TestCableBroadcast < Minitest::Test
   def test_a_remove_takes_no_html
     message = refusal(<<~RB + cable('channel "HeartbeatChannel"'), views: NOTE)
       get "/n" do
-        broadcast_turbo("board", action: :remove, target: "n", html: render_string(:note))
+        broadcast_turbo("board", action: :remove, target: "n", html: render_to_string(:note))
         "sent"
       end
     RB
@@ -331,7 +393,7 @@ class TestCableBroadcast < Minitest::Test
     message = refusal(<<~RB + room_cable, head: MEMBER_HEAD)
       get "/n" do
         room = room_for_user(id: 1, user_id: 1)
-        return halt(404, "") if room.nil?
+        return render plain: "", status: :not_found if room.nil?
         broadcast_remove_to room, :messages, target: "x", app: "campfire"
         "sent"
       end
@@ -364,7 +426,7 @@ class TestCableBroadcast < Minitest::Test
     assert_match(/unknown keyword `action:` for broadcast_remove_to/, message)
     message = refusal(<<~RB + cable('channel "BoardChannel", signed_stream: :secret_key'), views: NOTE)
       get "/n" do
-        broadcast_remove_to "board", target: "x", html: render_string(:note)
+        broadcast_remove_to "board", target: "x", html: render_to_string(:note)
         "sent"
       end
     RB

@@ -32,6 +32,17 @@ module AxumDsl
         %W[#{name}_attachment #{name}_blob].each { |assoc| @graph.derive("assoc:#{model}.#{assoc}", from: [src], rule: "has_one_attached", at: derived["at"]) }
       end
 
+      # `enum :role, %i[member bot]` of a model: the declaration, the two scopes each value derives (`member`, `not_member`) and its exprs
+      # (`member?`, `role_name`).
+      def graph_enum(model, column, values, exprs, derived)
+        return unless @graph
+
+        src = "enum:#{model}.#{column}"
+        @graph.declare(src, at: derived["at"])
+        values.each { |v| [v, "not_#{v}"].each { |scope| @graph.derive("scope:#{model}.#{scope}", from: [src], rule: "enum", at: derived["at"]) } }
+        exprs.each { |name| @graph.derive("expr:#{model}.#{name}", from: [src], rule: "enum", at: derived["at"]) }
+      end
+
       # One statement `attach` runs (role: insert, detach, attach, touch), derived from the same declaration.
       def graph_attached_statement(model, name, statement, role, derived)
         @graph&.derive("query:#{statement}", from: ["attached:#{model}.#{name}"], rule: "has_one_attached #{role}", at: derived["at"])
@@ -61,6 +72,21 @@ module AxumDsl
         src = "column:#{d["from"]}"
         @graph.declare(src, at: d["at"])
         @graph.derive("param:#{route}.#{field["name"]}", from: [src], rule: d["via"] || "path param", at: node, type: field["type"].to_s)
+      end
+
+      # The hook for a form field `params.expect(user: [:name])` adds to a route: it takes its type from the column (or the
+      # `has_one_attached`) of the model named like the envelope, by the rule `expect user`; a key typed in the call is declared.
+      def graph_expect_param(route, field, node)
+        e = field["expected"]
+        return unless @graph && e
+
+        id = "param:#{route}.#{field["name"]}"
+        if e["source"]
+          @graph.declare(e["source"], at: e["at"])
+          @graph.derive(id, from: [e["source"]], rule: e["rule"], at: node, type: field["type"].to_s)
+        else
+          @graph.declare(id, at: node, type: field["type"].to_s)
+        end
       end
     end
 

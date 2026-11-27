@@ -90,7 +90,7 @@ class TestLogin < Minitest::Test
     rust = main(OPTIONAL + <<~RB)
       get "/x", params: :P do
         a = params[:a]
-        return halt(400, "bad") if a.nil? || a.length > 3
+        return render plain: "bad", status: :bad_request if a.nil? || a.length > 3
         a
       end
     RB
@@ -102,7 +102,7 @@ class TestLogin < Minitest::Test
     message = refusal(OPTIONAL + <<~RB)
       get "/x", params: :P do
         a = params[:a]
-        return halt(400, "bad") unless a.nil? || a.length > 3
+        return render plain: "bad", status: :bad_request unless a.nil? || a.length > 3
         a
       end
     RB
@@ -116,8 +116,8 @@ class TestLogin < Minitest::Test
       cookie(:who)
     end
 
-    before do
-      return redirect("/login") if current(:who).nil?
+    before_action do
+      return redirect_to("/login") if current(:who).nil?
       "continue"
     end
 
@@ -149,7 +149,7 @@ class TestLogin < Minitest::Test
 
   def test_a_filter_and_a_route_bind_what_they_read_of_the_request
     rust = main(COOKIES + CURRENT)
-    assert_includes rust, "let __currents = request.extensions().get::<::std::sync::Arc<AxumDslCurrents>>().cloned().unwrap_or_default();"
+    assert_includes rust, "let __currents = __parts.extensions.get::<::std::sync::Arc<AxumDslCurrents>>().cloned().unwrap_or_default();"
     assert_includes rust, "::axum::Extension(__currents): ::axum::Extension<::std::sync::Arc<AxumDslCurrents>>"
     assert_includes rust, "__headers: ::axum::http::HeaderMap"
   end
@@ -195,7 +195,7 @@ class TestLogin < Minitest::Test
     rust = main(COOKIES + <<~RB)
       get "/x" do
         set_cookie :session_token, "v", http_only: true, same_site: :strict, permanent: true
-        redirect("/")
+        redirect_to("/")
       end
     RB
     assert_includes rust, 'axum_dsl_set_cookie("session_token", "v", true, "Strict", false, Some(631139040))'
@@ -209,7 +209,7 @@ class TestLogin < Minitest::Test
       get "/x" do
         mine = cookie(:_campfire_session, signed: false).to_s
         set_cookie :_campfire_session, "#{mine}.flash", signed: false
-        redirect("/")
+        redirect_to("/")
       end
     RB
     assert_includes rust, "axum_dsl_cookie_raw(&__headers, \"_campfire_session\")"
@@ -220,7 +220,7 @@ class TestLogin < Minitest::Test
     rust = main(COOKIES + <<~'RB')
       get "/x" do
         set_cookie :seen, "1", signed: false
-        return redirect("/") if user_agent == "bot"
+        return redirect_to("/") if user_agent == "bot"
         "ok"
       end
     RB
@@ -230,7 +230,7 @@ class TestLogin < Minitest::Test
   end
 
   def test_delete_cookie_alone_needs_no_signing
-    files = compile(COOKIES + "get \"/x\" do\n  delete_cookie :session_token\n  redirect(\"/\")\nend\n")
+    files = compile(COOKIES + "get \"/x\" do\n  delete_cookie :session_token\n  redirect_to(\"/\")\nend\n")
     assert_includes files["src/main.rs"], 'axum_dsl_delete_cookie("session_token")'
     refute_includes files["src/main.rs"], "axum_dsl_cookie_mac"
     refute_includes files["Cargo.toml"], "\nhmac = "
@@ -285,13 +285,13 @@ class TestLogin < Minitest::Test
     refute_includes main("get \"/x\" do\n  \"ok\"\nend\n"), "::axum::body::Bytes"
     both = refusal("params :P do\n  field :a, :string\nend\nput \"/echo\", params: :P do\n  request_body + params[:a]\nend\n")
     assert_includes both, "reads the raw request body", "a JSON params group would take the body too"
-    assert_includes refusal("before do\n  request_body\nend\nget \"/x\" do\n  \"ok\"\nend\n"), "request_body"
+    assert_includes refusal("before_action do\n  request_body\nend\nget \"/x\" do\n  \"ok\"\nend\n"), "request_body"
     assert_includes refusal("get \"/x\" do\n  request_body(1)\nend\n"), "takes no arguments"
   end
 
   def test_request_path_is_for_a_before_filter
-    rust = main("before do\n  return redirect(\"/\") if request_path == \"/a\"\n  \"continue\"\nend\nget \"/x\" do\n  \"ok\"\nend\n")
-    assert_includes rust, "let __path = request.uri().path().to_string();"
+    rust = main("before_action do\n  return redirect_to(\"/\") if request_path == \"/a\"\n  \"continue\"\nend\nget \"/x\" do\n  \"ok\"\nend\n")
+    assert_includes rust, "let __path = __parts.uri.path();"
     assert_includes refusal("get \"/x\" do\n  request_path\nend\n"), "before"
   end
 
@@ -300,8 +300,8 @@ class TestLogin < Minitest::Test
     assert_includes route, "__method: ::axum::http::Method"
     refute_includes route, "Method(__method)", "http::Method's field is private, so a tuple-struct pattern is E0603"
     assert_includes route, "__method.as_str().to_string()", "axum's Method as_str is upper case"
-    filter = main("before do\n  return redirect(\"/\") if request_method == \"POST\"\n  \"continue\"\nend\nget \"/x\" do\n  \"ok\"\nend\n")
-    assert_includes filter, "let __method = request.method().clone();", "a filter reads the method before next.run"
+    filter = main("before_action do\n  return redirect_to(\"/\") if request_method == \"POST\"\n  \"continue\"\nend\nget \"/x\" do\n  \"ok\"\nend\n")
+    assert_includes filter, "let __method = &__parts.method;", "a filter reads the method before next.run"
     assert_includes refusal("helper :m, args: [], returns: :string do\n  request_method\nend\n"), "request_method reads the request"
     assert_includes refusal("get \"/x\" do\n  request_method(1)\nend\n"), "takes no arguments"
     assert_includes refusal(<<~RB), "route or a `before` filter"
@@ -309,6 +309,16 @@ class TestLogin < Minitest::Test
         request_method
       end
     RB
+  end
+
+  def test_request_dot_get_head_and_remote_ip_are_the_rails_spellings
+    rust = main("get \"/m\" do\n  request.get? || request.head? ? request.remote_ip : \"\"\nend\n")
+    assert_includes rust, "__method.as_str() == \"GET\""
+    assert_includes rust, "__method.as_str() == \"HEAD\""
+    assert_includes rust, "axum_dsl_request_ip(&__headers, __peer)"
+    assert_includes refusal("get \"/x\" do\n  request.post?\nend\n"), "`request.post?` is not supported"
+    assert_includes refusal("get \"/x\" do\n  request\nend\n"), "`request` is read as"
+    assert_includes refusal("helper :m, args: [], returns: :bool do\n  request.get?\nend\n"), "request_method reads the request"
   end
 
   def test_trust_forwarded_for_trusts_the_header_for_request_ip
@@ -704,7 +714,7 @@ class TestLogin < Minitest::Test
     assert_includes rust, "_ => String::from(\"null\")", "a cookie with no lifetime keeps Rails' exp: null"
     assert_includes rust, "fn axum_dsl_cookie_rails7_exp_ms(text: &str) -> Option<i64> {",
                     "the verifier parses the ISO8601 string Rails writes"
-    assert_includes rust, "let exp = exp.as_str()?", "a non-string exp is refused, not coerced"
+    assert_includes rust, "AxumDslRails7Exp::Other(_) => return None,", "a non-string exp is refused, not coerced"
     assert_includes rust, "if axum_dsl_cookie_rails7_exp_ms(exp)? <= axum_dsl_cookie_rails7_now_ms() {",
                     "an expired exp is refused with millisecond precision"
     assert_includes rust, "if !(1..=12).contains(&month)", "invalid month/day/hour/min/sec are refused"

@@ -52,7 +52,9 @@ module AxumDsl
       cable = ir["cable"]
       member = members?(ir)
       out = []
-      out.concat(lines(fill(RUNTIME, cable)))
+      runtime = fill(RUNTIME, cable)
+      runtime = profile_broadcast(runtime) if ir["profile"] == true
+      out.concat(lines(runtime))
       out << ""
       out.concat(lines(fill(COMMANDS, cable)))
       out << ""
@@ -69,6 +71,17 @@ module AxumDsl
     end
 
     def lines(text) = text.lines.map(&:chomp)
+
+    # `set :profile, true`: a `cable.broadcast` span around the hub write of one message, with its stream, the bytes
+    # of the message and the number of subscriptions it was queued to.
+    def profile_broadcast(text)
+      head = "fn axum_dsl_cable_broadcast(stream: &str, json: String) {\n"
+      loop_head = "        for target in targets {\n"
+      raise "Cable.profile_broadcast: the broadcast function changed" unless text.include?(head) && text.include?(loop_head)
+
+      text.sub(head, "#{head}    let __span = ::tracing::info_span!(target: \"profile\", \"cable.broadcast\", stream = stream, bytes = json.len() as u64, targets = ::tracing::field::Empty);\n    let __entered = __span.enter();\n")
+          .sub(loop_head, "        __span.record(\"targets\", targets.len() as u64);\n#{loop_head}")
+    end
 
     def fill(text, cable)
       text.gsub("@@PATH@@", AxumDsl.rstr(cable["path"]))
@@ -97,7 +110,7 @@ module AxumDsl
       params << "__stream_for: &str" if body["stream_for"]
       string = body["ret"] == "string"
       tail = string ? ["    Ok(#{body['expr']})"] : ["    #{body['expr']};", "    Ok(())"]
-      ["async fn #{name}(#{params.join(', ')}) -> Result<#{string ? 'String' : '()'}, String> {",
+      ["async fn #{name}(#{params.join(', ')}) -> Result<#{string ? 'String' : '()'}, AppError> {",
        *body["locals"].map { |l| "    #{l}" },
        *tail,
        "}"]
@@ -281,6 +294,7 @@ module AxumDsl
 
       static AXUM_DSL_CABLE_HUB: ::std::sync::LazyLock<::std::sync::Mutex<::std::collections::HashMap<String, Vec<AxumDslCableTarget>>>> =
           ::std::sync::LazyLock::new(|| ::std::sync::Mutex::new(::std::collections::HashMap::new()));
+      static AXUM_DSL_CABLE_SUBSCRIBERS: ::std::sync::atomic::AtomicUsize = ::std::sync::atomic::AtomicUsize::new(0);
       static AXUM_DSL_CABLE_IDS: ::std::sync::atomic::AtomicU64 = ::std::sync::atomic::AtomicU64::new(1);
 
       // The subscription a connection holds for one identifier: what it was made for, and where it listens.
@@ -333,6 +347,7 @@ module AxumDsl
       fn axum_dsl_cable_join(stream: &str, target: AxumDslCableTarget) {
           let mut hub = AXUM_DSL_CABLE_HUB.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
           hub.entry(stream.to_string()).or_default().push(target);
+          AXUM_DSL_CABLE_SUBSCRIBERS.fetch_add(1, ::std::sync::atomic::Ordering::Release);
       }
 
       fn axum_dsl_cable_leave(connection: u64, streams: &[String], identifier: &str) {
@@ -340,7 +355,12 @@ module AxumDsl
           for stream in streams {
               let empty = match hub.get_mut(stream) {
                   Some(targets) => {
+                      let before = targets.len();
                       targets.retain(|target| !(target.connection == connection && target.identifier == identifier));
+                      let removed = before.saturating_sub(targets.len());
+                      if removed > 0 {
+                          AXUM_DSL_CABLE_SUBSCRIBERS.fetch_sub(removed, ::std::sync::atomic::Ordering::Release);
+                      }
                       targets.is_empty()
                   }
                   None => false,
@@ -387,6 +407,9 @@ module AxumDsl
               let _ = writeln!(file, "{line}");
               let _ = file.flush();
           }
+          if AXUM_DSL_CABLE_SUBSCRIBERS.load(::std::sync::atomic::Ordering::Acquire) == 0 {
+              return;
+          }
           let message = axum_dsl_cable_escape(&json);
           let hub = AXUM_DSL_CABLE_HUB.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
           if let Some(targets) = hub.get(stream) {
@@ -396,16 +419,27 @@ module AxumDsl
           }
       }
 
+      // Whether any WebSocket subscription is active (or broadcast logging is enabled): lets routes skip
+      // fan-out queries like room_member_ids when no client can receive the broadcast.
+      #[allow(dead_code)]
+      fn axum_dsl_cable_has_subscribers() -> bool {
+          axum_dsl_cable_log().is_some()
+              || AXUM_DSL_CABLE_SUBSCRIBERS.load(::std::sync::atomic::Ordering::Acquire) > 0
+      }
+
       // Whether any subscription is listening on the stream these parts name. `broadcast_turbo` uses it to skip
       // rendering a template when there is nobody to send it to.
       #[allow(dead_code)]
       fn axum_dsl_cable_listening(parts: &[&str]) -> bool {
+          if axum_dsl_cable_log().is_some() {
+              return parts.iter().any(|part| !part.trim().is_empty());
+          }
+          if AXUM_DSL_CABLE_SUBSCRIBERS.load(::std::sync::atomic::Ordering::Acquire) == 0 {
+              return false;
+          }
           let parts: Vec<&str> = parts.iter().copied().filter(|part| !part.trim().is_empty()).collect();
           if parts.is_empty() {
               return false;
-          }
-          if axum_dsl_cable_log().is_some() {
-              return true;
           }
           let hub = AXUM_DSL_CABLE_HUB.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
           hub.get(&parts.join(":")).is_some_and(|targets| !targets.is_empty())

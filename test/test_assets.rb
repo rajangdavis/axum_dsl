@@ -207,7 +207,7 @@ class TestAssets < Minitest::Test
   # serve_file takes the same `skip:` as a route: the named filter steps aside for GET and HEAD of its path.
   def test_serve_file_skip_steps_the_filter_aside_for_its_path
     main = compile_files(<<~RB, extra: { "public/page.html" => "<p>hi</p>\n" })["src/main.rs"]
-      before :authenticate do
+      before_action :authenticate do
         "continue"
       end
 
@@ -247,5 +247,66 @@ class TestAssets < Minitest::Test
       end
     RB
     assert_includes message, "relative, without a leading /"
+  end
+
+  # `{{ image_tag }}` writes Rails' tag bytes; the Rust string literal escapes `"`, so unescape it to read the HTML.
+  IMG_ROUTE = <<~RB
+    static "/assets", dir: "public", digest: true
+
+    get "/" do
+      render :home
+    end
+  RB
+
+  def image_html(marker)
+    files = compile_files(IMG_ROUTE, views: { "views/home.html" => "#{marker}\n" }, extra: { "public/campfire.css" => CSS })
+    files["src/main.rs"].gsub('\"', '"')
+  end
+
+  def image_refusal(marker)
+    refusal(IMG_ROUTE, views: { "views/home.html" => "#{marker}\n" }, extra: { "public/campfire.css" => CSS })
+  end
+
+  def test_image_tag_writes_rails_attribute_order_src_then_size
+    html = image_html('{{ image_tag "campfire.css", aria: { hidden: "true" }, class: "colorize--black", size: 20 }}')
+    assert_includes html, '<img aria-hidden="true" class="colorize--black" src="/assets/campfire-08bc2f1d.css" width="20" height="20" />'
+  end
+
+  def test_image_tag_size_forms_and_plain_options
+    html = image_html('{{ image_tag "campfire.css", alt: "Logo", size: "300x200", loading: "lazy", data: { upload_preview_target: "image" } }}')
+    assert_includes html, '<img alt="Logo" loading="lazy" data-upload-preview-target="image" src="/assets/campfire-08bc2f1d.css" width="300" height="200" />'
+  end
+
+  def test_image_tag_without_options_and_with_integer_options
+    assert_includes image_html('{{ image_tag "campfire.css" }}'), '<img src="/assets/campfire-08bc2f1d.css" />'
+    assert_includes image_html('{{ image_tag "campfire.css", width: 5, height: 6 }}'),
+                    '<img width="5" height="6" src="/assets/campfire-08bc2f1d.css" />'
+  end
+
+  def test_image_tag_hidden_true_writes_boolean_attribute
+    html = image_html('{{ image_tag "campfire.css", aria: { hidden: "true" }, size: 20, hidden: true }}')
+    assert_includes html, '<img aria-hidden="true" hidden="hidden" src="/assets/campfire-08bc2f1d.css" width="20" height="20" />'
+    assert_includes image_refusal('{{ image_tag "campfire.css", hidden: "yes" }}'), "`hidden:` takes `true`"
+  end
+
+  def test_image_tag_escapes_values_as_rails_does
+    html = image_html(%q({{ image_tag "campfire.css", alt: "a & b < c > 'd'" }}))
+    assert_includes html, 'alt="a &amp; b &lt; c &gt; &#39;d&#39;"'
+  end
+
+  def test_image_tag_text_around_it_is_kept
+    html = image_html('<p>{{ image_tag "campfire.css", size: 20 }} tail</p>')
+    assert_includes html, '<p><img src="/assets/campfire-08bc2f1d.css" width="20" height="20" /> tail</p>'
+  end
+
+  def test_image_tag_refusals
+    assert_includes image_refusal('{{ image_tag "campfire.css", sizes: "x" }}'), "has no option `sizes:`"
+    assert_includes image_refusal('{{ image_tag "nope.svg" }}'), "names no file under the \"/assets\" mount"
+    assert_includes image_refusal('{{ image_tag campfire.css }}'), "takes a file's path as a double-quoted string first"
+    assert_includes image_refusal('{{ image_tag "campfire.css", size: "big" }}'), "`size:` is `20` or `\"20x30\"`"
+    assert_includes image_refusal('{{ image_tag "campfire.css", size: 20, width: 5 }}'), "not both"
+    assert_includes image_refusal('{{ image_tag "campfire.css", alt: name }}'), "double-quoted string or an integer"
+    assert_includes image_refusal('{{ image_tag "campfire.css", alt: "a", alt: "b" }}'), "`alt:` twice"
+    assert_includes image_refusal('{{ image_tag "campfire.css", aria: { hidden: "true" }}'), "closed by `}`"
   end
 end

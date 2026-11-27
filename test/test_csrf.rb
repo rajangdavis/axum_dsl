@@ -122,7 +122,7 @@ class TestCsrf < Minitest::Test
   def test_a_before_filter_that_renders_the_marker_reads_the_extension_too
     rust = main(<<~RB, views: { "views/form.html" => FORM })
       use_layer :csrf
-      before do
+      before_action do
         render :form
       end
       get "/x" do

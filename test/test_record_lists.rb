@@ -145,4 +145,20 @@ class TestRecordLists < Minitest::Test
       assert_match(/for __it_b in &[^{]*boosts/, rs)
     end
   end
+
+  def test_only_if_guards_the_sub_query_on_a_bool_column
+    guarded = "record :Message do\n  field :id, :i64\n  field :has_boosts, :bool\n  field :boosts, list(:Boost), from: :boosts_of, only_if: :has_boosts\nend\n"
+    msgs = %(query :messages, args: {}, returns: list(:Message), sql: "SELECT id, 1 AS has_boosts FROM messages"\n)
+    rs = compile(BOOST + guarded + BOOSTS_OF + msgs + ROUTE)
+    assert_includes rs, "if __row.has_boosts { __row.boosts = query_boosts_of_on(__c, __row.id)?; }"
+  end
+
+  def test_only_if_requires_a_non_optional_bool_column
+    missing = "record :Message do\n  field :id, :i64\n  field :boosts, list(:Boost), from: :boosts_of, only_if: :has_boosts\nend\n"
+    assert_includes refusal(BOOST + missing + BOOSTS_OF + MESSAGES + ROUTE), "has no such column"
+    wrong = "record :Message do\n  field :id, :i64\n  field :boosts, list(:Boost), from: :boosts_of, only_if: :id\nend\n"
+    assert_includes refusal(BOOST + wrong + BOOSTS_OF + MESSAGES + ROUTE), "must be a :bool column"
+    opt = "record :Message do\n  field :id, :i64\n  field :flag, :bool, optional: true\n  field :boosts, list(:Boost), from: :boosts_of, only_if: :flag\nend\n"
+    assert_includes refusal(BOOST + opt + BOOSTS_OF + %(query :messages, args: {}, returns: list(:Message), sql: "SELECT id, 1 AS flag FROM messages"\n) + ROUTE), "cannot guard"
+  end
 end

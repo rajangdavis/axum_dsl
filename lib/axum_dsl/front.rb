@@ -36,7 +36,7 @@ module AxumDsl
       return "" unless used?(ir)
 
       lines = ["\nhttpdate = \"1\""]
-      lines << "\nflate2 = \"1\"" unless defined?(AxumDsl::ResponseCache) && AxumDsl::ResponseCache.used?(ir)
+      lines << "\nflate2 = { version = \"1\", default-features = false, features = [\"zlib-rs\", \"runtime_detection\"] }" unless defined?(AxumDsl::ResponseCache) && AxumDsl::ResponseCache.used?(ir)
       lines.join
     end
 
@@ -95,7 +95,13 @@ module AxumDsl
     # Rails' test environment answers without Thruster: no deflate, no cache, no Date.
     def items(ir)
       enabled = entry(ir)&.[]("enabled")
-      runtime = RUNTIME.lines.map(&:chomp)
+      private_check =
+        if defined?(AxumDsl::ResponseCache) && AxumDsl::ResponseCache.used?(ir)
+          "AXUM_DSL_CACHE_ROUTES.iter().any(|pattern| axum_dsl_skip_match(pattern, request.uri().path()))"
+        else
+          "false"
+        end
+      runtime = RUNTIME.sub("__IS_PRIVATE__", private_check).lines.map(&:chomp)
       if enabled
         runtime = runtime.map { |l| l.sub("async fn axum_dsl_front(request:", "async fn axum_dsl_front_on(request:") }
         runtime += ["", "async fn axum_dsl_front(request: ::axum::extract::Request, next: ::axum::middleware::Next) -> ::axum::response::Response {",
@@ -132,17 +138,30 @@ module AxumDsl
           size: usize,
       }
 
-      static AXUM_DSL_FRONT: ::std::sync::OnceLock<::std::sync::Mutex<AxumDslFrontCache>> = ::std::sync::OnceLock::new();
+      static AXUM_DSL_FRONT: ::std::sync::OnceLock<::std::sync::RwLock<AxumDslFrontCache>> = ::std::sync::OnceLock::new();
+      static AXUM_DSL_FRONT_HAS_ITEMS: ::std::sync::atomic::AtomicBool = ::std::sync::atomic::AtomicBool::new(false);
 
-      fn axum_dsl_front_cache() -> ::std::sync::MutexGuard<'static, AxumDslFrontCache> {
-          AXUM_DSL_FRONT
-              .get_or_init(|| ::std::sync::Mutex::new(AxumDslFrontCache::default()))
-              .lock()
-              .unwrap_or_else(|poisoned| poisoned.into_inner())
+      fn axum_dsl_front_cache_cell() -> &'static ::std::sync::RwLock<AxumDslFrontCache> {
+          AXUM_DSL_FRONT.get_or_init(|| ::std::sync::RwLock::new(AxumDslFrontCache::default()))
       }
 
       fn axum_dsl_front_text<'a>(headers: &'a ::axum::http::HeaderMap, name: &str) -> &'a str {
           headers.get(name).and_then(|value| value.to_str().ok()).unwrap_or("")
+      }
+
+      fn axum_dsl_front_contains_ci(haystack: &str, needle: &str) -> bool {
+          let h = haystack.as_bytes();
+          let n = needle.as_bytes();
+          !n.is_empty() && h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+      }
+
+      fn axum_dsl_front_has_vary_token(headers: &::axum::http::HeaderMap, wanted: &str) -> bool {
+          headers
+              .get_all("vary")
+              .iter()
+              .filter_map(|value| value.to_str().ok())
+              .flat_map(|value| value.split(','))
+              .any(|token| token.trim().eq_ignore_ascii_case(wanted))
       }
 
       // Thruster's CacheStatus: how long the response may be kept, if at all.
@@ -151,10 +170,14 @@ module AxumDsl
           if !(200..=399).contains(&code) || code == 304 {
               return None;
           }
+          let raw_control = axum_dsl_front_text(headers, "cache-control");
+          if !axum_dsl_front_contains_ci(raw_control, "public") {
+              return None;
+          }
           if axum_dsl_front_text(headers, "vary").contains('*') {
               return None;
           }
-          let control = axum_dsl_front_text(headers, "cache-control").to_ascii_lowercase();
+          let control = raw_control.to_ascii_lowercase();
           let directives: Vec<&str> = control.split(',').map(str::trim).collect();
           if !directives.contains(&"public") || directives.contains(&"no-cache") {
               return None;
@@ -184,6 +207,18 @@ module AxumDsl
 
       // gzhttp's Vary: Accept-Encoding, after the app's own tokens, in one header.
       fn axum_dsl_front_add_vary(headers: &mut ::axum::http::HeaderMap) {
+          let mut iter = headers.get_all("vary").iter();
+          let Some(first) = iter.next() else {
+              headers.insert("vary", ::axum::http::HeaderValue::from_static("accept-encoding"));
+              return;
+          };
+          if iter.next().is_none() && first.as_bytes() == b"Accept" {
+              headers.insert("vary", ::axum::http::HeaderValue::from_static("Accept, accept-encoding"));
+              return;
+          }
+          if axum_dsl_front_has_vary_token(headers, "*") || axum_dsl_front_has_vary_token(headers, "accept-encoding") {
+              return;
+          }
           let mut tokens: Vec<String> = headers
               .get_all("vary")
               .iter()
@@ -192,9 +227,6 @@ module AxumDsl
               .map(|token| token.trim().to_owned())
               .filter(|token| !token.is_empty())
               .collect();
-          if tokens.iter().any(|token| token == "*" || token.eq_ignore_ascii_case("accept-encoding")) {
-              return;
-          }
           tokens.push("accept-encoding".to_owned());
           if let Ok(value) = ::axum::http::HeaderValue::from_str(&tokens.join(", ")) {
               headers.insert("vary", value);
@@ -202,15 +234,21 @@ module AxumDsl
       }
 
       fn axum_dsl_front_accepts_gzip(accept_encoding: &str) -> bool {
+          if matches!(accept_encoding, "gzip" | "gzip, deflate" | "gzip, deflate, br" | "gzip, deflate, br, zstd") {
+              return true;
+          }
+          if accept_encoding.is_empty() {
+              return false;
+          }
           let mut gzip: Option<f64> = None;
           let mut any: Option<f64> = None;
           for part in accept_encoding.split(',') {
               let mut pieces = part.split(';');
-              let coding = pieces.next().unwrap_or("").trim().to_ascii_lowercase();
+              let coding = pieces.next().unwrap_or("").trim();
               let quality = pieces
                   .find_map(|piece| piece.trim().strip_prefix("q=").map(|value| value.trim().parse::<f64>().unwrap_or(0.0)))
                   .unwrap_or(1.0);
-              if coding == "gzip" {
+              if coding.eq_ignore_ascii_case("gzip") {
                   gzip = Some(quality);
               } else if coding == "*" {
                   any = Some(quality);
@@ -226,7 +264,7 @@ module AxumDsl
           let upgrade = axum_dsl_front_text(request.headers(), "connection") == "Upgrade"
               || axum_dsl_front_text(request.headers(), "upgrade") == "websocket";
           let mut response = next.run(request).await;
-          let had_vary = axum_dsl_front_vary_names(response.headers()).iter().any(|token| token == "accept-encoding");
+          let had_vary = axum_dsl_front_has_vary_token(response.headers(), "accept-encoding");
           axum_dsl_front_add_vary(response.headers_mut());
           let status = response.status().as_u16();
           let headers = response.headers();
@@ -235,7 +273,7 @@ module AxumDsl
           // (a media request says `identity;q=1, *;q=0`); `blocked` is what rules it out.
           let blocked = upgrade
               || matches!(status, 100..=199 | 204 | 304)
-              || axum_dsl_front_text(headers, "cache-control").to_ascii_lowercase().contains("no-transform")
+              || axum_dsl_front_contains_ci(axum_dsl_front_text(headers, "cache-control"), "no-transform")
               || !(encoding.is_empty() || encoding.eq_ignore_ascii_case("identity"))
               || axum_dsl_front_text(headers, "content-type").starts_with("text/event-stream");
           let skip = !accepts || blocked;
@@ -321,7 +359,7 @@ module AxumDsl
           if size > AXUM_DSL_FRONT_MAX_ITEM || size > AXUM_DSL_FRONT_CAPACITY {
               return;
           }
-          let mut cache = axum_dsl_front_cache();
+          let mut cache = axum_dsl_front_cache_cell().write().unwrap_or_else(|poisoned| poisoned.into_inner());
           while cache.size + size > AXUM_DSL_FRONT_CAPACITY {
               let soonest = cache.items.iter().min_by_key(|(_, entry)| entry.expires).map(|(key, _)| key.clone());
               let Some(soonest) = soonest else { break };
@@ -343,6 +381,7 @@ module AxumDsl
           }
           cache.size += size;
           cache.names.insert(base, names);
+          AXUM_DSL_FRONT_HAS_ITEMS.store(true, ::std::sync::atomic::Ordering::Release);
       }
 
       // The parity harness runs the candidate under libfaketime, so SystemTime::now is the seed
@@ -367,57 +406,74 @@ module AxumDsl
           epoch.saturating_add(started.elapsed().as_secs())
       }
 
-      fn axum_dsl_front_real_date() -> String {
-          let time = ::std::time::UNIX_EPOCH + ::std::time::Duration::from_secs(axum_dsl_front_real_epoch());
-          ::httpdate::fmt_http_date(time)
-      }
-
       fn axum_dsl_front_add_date(headers: &mut ::axum::http::HeaderMap) {
-          if let Ok(value) = ::axum::http::HeaderValue::from_str(&axum_dsl_front_real_date()) {
+          thread_local! {
+              static CACHED_DATE: ::std::cell::RefCell<(u64, ::axum::http::HeaderValue)> =
+                  const { ::std::cell::RefCell::new((u64::MAX, ::axum::http::HeaderValue::from_static(""))) };
+          }
+          let epoch = axum_dsl_front_real_epoch();
+          let value = CACHED_DATE.with(|cell| {
+              let mut slot = cell.borrow_mut();
+              if slot.0 != epoch {
+                  let time = ::std::time::UNIX_EPOCH + ::std::time::Duration::from_secs(epoch);
+                  if let Ok(v) = ::axum::http::HeaderValue::from_str(&::httpdate::fmt_http_date(time)) {
+                      *slot = (epoch, v);
+                  }
+              }
+              slot.1.clone()
+          });
+          if !value.is_empty() {
               headers.insert(::axum::http::header::DATE, value);
           }
       }
 
       async fn axum_dsl_front_inner(request: ::axum::extract::Request, next: ::axum::middleware::Next) -> ::axum::response::Response {
-          let method = request.method().clone();
-          let headers_in = request.headers().clone();
-          let upgrade = axum_dsl_front_text(&headers_in, "connection") == "Upgrade" || axum_dsl_front_text(&headers_in, "upgrade") == "websocket";
-          let length = request.uri().path_and_query().map_or(0, |target| target.as_str().len());
-          let cacheable = (method == ::axum::http::Method::GET || method == ::axum::http::Method::HEAD)
-              && !upgrade
-              && axum_dsl_front_text(&headers_in, "range").is_empty()
-              && length <= AXUM_DSL_FRONT_MAX_URI;
+          let method = request.method();
+          let cacheable = (*method == ::axum::http::Method::GET || *method == ::axum::http::Method::HEAD)
+              && axum_dsl_front_text(request.headers(), "connection") != "Upgrade"
+              && axum_dsl_front_text(request.headers(), "upgrade") != "websocket"
+              && axum_dsl_front_text(request.headers(), "range").is_empty()
+              && request.uri().path_and_query().map_or(0, |target| target.as_str().len()) <= AXUM_DSL_FRONT_MAX_URI;
           if !cacheable {
               let mut response = axum_dsl_front_deflate(request, next, true).await;
               response.headers_mut().insert("x-cache", ::axum::http::HeaderValue::from_static("bypass"));
               return response;
           }
-          let base = format!(
-              "{}\n{}\n{}\n{}",
-              method,
-              request.uri().path(),
-              request.uri().query().unwrap_or(""),
-              axum_dsl_front_text(&headers_in, "host")
-          );
-          let names = axum_dsl_front_cache().names.get(&base).cloned().unwrap_or_default();
-          let key = format!("{base}{}", axum_dsl_front_variant(&names, &headers_in));
-          let found = {
-              let cache = axum_dsl_front_cache();
-              let now = ::std::time::Instant::now();
-              let hit = cache
-                  .items
-                  .get(&key)
-                  .filter(|entry| entry.expires >= now)
-                  .map(|entry| (entry.status, entry.headers.clone(), entry.body.clone()));
-              hit
-          };
-          if let Some((status, headers, body)) = found {
-              return axum_dsl_front_hit(status, headers, body, axum_dsl_front_text(&headers_in, "if-none-match"));
+          let is_private = __IS_PRIVATE__;
+          let mut base_opt: Option<String> = None;
+          if !is_private && AXUM_DSL_FRONT_HAS_ITEMS.load(::std::sync::atomic::Ordering::Acquire) {
+              let base = format!(
+                  "{}\n{}\n{}\n{}",
+                  method,
+                  request.uri().path(),
+                  request.uri().query().unwrap_or(""),
+                  axum_dsl_front_text(request.headers(), "host")
+              );
+              let found = {
+                  let cache = axum_dsl_front_cache_cell().read().unwrap_or_else(|poisoned| poisoned.into_inner());
+                  cache.names.get(&base).and_then(|names| {
+                      let key = format!("{base}{}", axum_dsl_front_variant(names, request.headers()));
+                      let now = ::std::time::Instant::now();
+                      cache
+                          .items
+                          .get(&key)
+                          .filter(|entry| entry.expires >= now)
+                          .map(|entry| (entry.status, entry.headers.clone(), entry.body.clone()))
+                  })
+              };
+              if let Some((status, headers, body)) = found {
+                  return axum_dsl_front_hit(status, headers, body, axum_dsl_front_text(request.headers(), "if-none-match"));
+              }
+              base_opt = Some(base);
           }
+          let skip_store = AXUM_DSL_FRONT_CAPACITY == 0 || is_private;
+          let req_method = if skip_store || base_opt.is_some() { None } else { Some(request.method().clone()) };
+          let req_uri = if skip_store || base_opt.is_some() { None } else { Some(request.uri().clone()) };
+          let headers_in = if skip_store { None } else { Some(request.headers().clone()) };
           let mut response = axum_dsl_front_deflate(request, next, false).await;
-          let lifetime = if AXUM_DSL_FRONT_CAPACITY == 0 { None } else { axum_dsl_front_lifetime(response.status(), response.headers()) };
+          let lifetime = if skip_store { None } else { axum_dsl_front_lifetime(response.status(), response.headers()) };
           let sized = ::axum::body::HttpBody::size_hint(response.body()).exact().is_some_and(|length| length <= AXUM_DSL_FRONT_MAX_ITEM as u64);
-          let Some(lifetime) = lifetime.filter(|_| sized) else {
+          let Some((lifetime, headers_in)) = lifetime.filter(|_| sized).zip(headers_in) else {
               response.headers_mut().insert("x-cache", ::axum::http::HeaderValue::from_static("miss"));
               return response;
           };
@@ -432,6 +488,16 @@ module AxumDsl
                       .unwrap();
               }
           };
+          let base = base_opt.unwrap_or_else(|| {
+              let uri = req_uri.expect("uri captured");
+              format!(
+                  "{}\n{}\n{}\n{}",
+                  req_method.expect("method captured"),
+                  uri.path(),
+                  uri.query().unwrap_or(""),
+                  axum_dsl_front_text(&headers_in, "host")
+              )
+          });
           let names = axum_dsl_front_vary_names(&parts.headers);
           let key = format!("{base}{}", axum_dsl_front_variant(&names, &headers_in));
           axum_dsl_front_store(base, names, key, &parts, bytes.clone(), lifetime);

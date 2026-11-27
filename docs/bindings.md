@@ -10,8 +10,8 @@ directory as the DSL file, with `bindings/NAME.rb` in it; `use_bindings :name` l
 searched beyond that folder), and a body calls it as `Module.method(args)`. A missing file is an error that names
 the path it looked for.
 
-The repository ships one example binding, `examples/bindings/heck.rb` (case conversion backed by the `heck`
-crate), used by `examples/case.axum.rb` and checked end to end by `make e2e-case`; its `crate "heck", "0.5"` line is
+The repository ships one example binding, `examples/case/bindings/heck.rb` (case conversion backed by the `heck`
+crate), used by `examples/case/config/application.rbst` and checked end to end by `make e2e-case`; its `crate "heck", "0.5"` line is
 what puts heck in the emitted `Cargo.toml`. A smaller binding file looks like this:
 
 ```ruby
@@ -74,7 +74,7 @@ file "python/x.py", as: :x, entries: %i[place]           # read on each call, wi
 `rust_crate "name", "1", features: ["a", "b"], default_features: false` writes the dependency as a table
 (`name = { version = "1", default-features = false, features = ["a", "b"] }`); `features:` is a non-empty list
 of names made of letters, digits and `_ + . -`, each once. Without either keyword the line stays `name = "1"`.
-`examples/tls.axum.rb` uses them to pick the `ring` provider for `tokio-rustls`.
+`examples/tls/config/application.rbst` uses them to pick the `ring` provider for `tokio-rustls`.
 
 A `rust_fn`'s declared name is the Rust function's own name: `rust_fn :to_snake, args: [:string], returns:
 :string, from: :loud` finds `fn to_snake` inside the `loud` module (the `rust_file` with `as: :loud`), and
@@ -98,11 +98,11 @@ overrides the path at runtime, and `unchecked:` turns a check off. The compiler 
 `entries:` without checking them against the file, and `entry_args` emits `serde_json`, which the emitted
 crate depends on.
 
-Every one of these is exercised by `examples/hatches.axum.rb` (`rust_crate`, `rust_item`, `rust_fn`, `rust_file`
-with `examples/rust/shout.rs`, `cmd_fn`, `script_fn` with `sh` and `ruby`, and `file` read with `file_text`),
+Every one of these is exercised by `examples/hatches/config/application.rbst` (`rust_crate`, `rust_item`, `rust_fn`, `rust_file`
+with `examples/hatches/rust/shout.rs`, `cmd_fn`, `script_fn` with `sh` and `ruby`, and `file` read with `file_text`),
 which `test/e2e_hatches.sh` drives through `make e2e-hatches`; the subprocess routes there are given values
 meant to break a shell (`$HOME`, `;echo pwned`) to show they arrive as argv or stdin. Splitting a service across
-files with `use_dsl` is shown by `examples/split.axum.rb` and its fragments in `examples/split/`
-(`make e2e-split`); the fragments sit in a sub-folder so the `examples/*.axum.rb` glob never builds one directly.
-The `hatches` crate carries its `file` as `hatches/motd.txt` and reads it relative to the working directory,
+files with `use_dsl` is shown by `examples/split/split.axum.rb`, the one legacy root, and the fragments beside it
+(`make e2e-split`).
+The `hatches` crate carries its `file` as `motd.txt` and reads it relative to the working directory,
 so the crate and its binary can move together to another machine; `main.rs` has a golden.

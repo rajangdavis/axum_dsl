@@ -26,7 +26,7 @@ model :Room, table: :rooms do
   has_many :memberships
   scope :directs, -> { where(kind: "direct") }
   scope :visible_to, ->(uid) { joins(:memberships).where(memberships: { user_id: uid }) }
-query :q, args: { id: :i64 }, returns: list(:RoomId) do where(id: arg(:id)).touch end
+query :q, args: { id: :i64 }, returns: list(:RoomId) do where(id: arg(:id)).touch_all end
 end
 
 get "/x" do

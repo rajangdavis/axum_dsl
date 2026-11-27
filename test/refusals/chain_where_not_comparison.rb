@@ -1,4 +1,4 @@
-# expect: `where_not` takes `column: value` pairs
+# expect: `where.not` takes `column: value` pairs
 server "refuse", version: "0.1.0"
 set :port, 8080
 
@@ -26,7 +26,7 @@ model :Room, table: :rooms do
   has_many :memberships
   scope :directs, -> { where(kind: "direct") }
   scope :visible_to, ->(uid) { joins(:memberships).where(memberships: { user_id: uid }) }
-query :q, args: {}, returns: list(:RoomId) do where_not(gt(:id, 1)).select(:id) end
+query :q, args: {}, returns: list(:RoomId) do where.not(gt(:id, 1)).select(:id) end
 end
 
 get "/x" do

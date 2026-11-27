@@ -1,4 +1,4 @@
-# expect: no current `ghost` is declared above this body
+# expect: no current `ghost` is declared
 server "refuse", version: "0.1.0"
 set :port, 8080
 

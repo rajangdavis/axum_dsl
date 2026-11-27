@@ -35,6 +35,7 @@ module AxumDsl
         @input = input
         @output = output
         @documents = {}
+        Memo.enable # each file parses once per text across the compiles this server runs
         @roots = Root.new(glob: AxumSource::GLOB, includes: AxumSource.method(:includes), root: AxumSource.method(:root?))
         @shutdown = false
         @exit = false
@@ -86,10 +87,7 @@ module AxumDsl
         send_message(jsonrpc: "2.0", id: message["id"], error: { code: INTERNAL_ERROR, message: e.message }) if message.key?("id")
       end
 
-      def uri_to_path(uri)
-        rest = uri.sub(%r{\Afile://[^/]*}, "")
-        rest.gsub(/(?:%\h\h)+/) { |m| [m.delete("%")].pack("H*").force_encoding(Encoding::UTF_8) }
-      end
+      def uri_to_path(uri) = R2rCore::Lsp::Uri.to_path(uri)
 
       private
 
@@ -139,6 +137,9 @@ module AxumDsl
           when "textDocument/hover" then hover(params)
           when "textDocument/definition" then definition(params)
           when "textDocument/references" then references(params)
+          when "textDocument/documentSymbol" then document_symbol(params)
+          when "textDocument/inlayHint" then inlay_hint(params)
+          when "textDocument/codeAction" then code_action(params)
           when "textDocument/completion" then completion(params)
           else
             if EMPTY_ANSWERS_RESULT.key?(method)
@@ -185,7 +186,10 @@ module AxumDsl
             hoverProvider: true,
             definitionProvider: true,
             referencesProvider: true,
-            completionProvider: { triggerCharacters: [":"] }
+            documentSymbolProvider: true,
+            inlayHintProvider: true,
+            codeActionProvider: { codeActionKinds: ["quickfix"] },
+            completionProvider: { triggerCharacters: [":", ".", "["] }
           },
           serverInfo: { name: "axum_dsl", version: AxumDsl::VERSION }
         }
@@ -217,8 +221,11 @@ module AxumDsl
         doc = @documents[uri]
         path = uri_to_path(uri)
         table = @documents.to_h { |u, d| [uri_to_path(u), d.text] }
-        # A fragment is compiled from the root that splices it in (Root), with the open buffers over the files.
-        analysis = Sources.with_all(table) { Analysis.new(path, doc.text, root: @roots.find(path)) }
+        # A fragment or app-tree file is compiled from its root (use_dsl root first, else config/application.rbst).
+        fragment = !AxumSource.root?(doc.text)
+        root = Sources.with_all(table) { AxumSource.root_for(@roots, path, doc.text) }
+        apart = root.nil? && fragment
+        analysis = Sources.with_all(table) { Analysis.new(path, doc.text, root: root, apart: apart) }
         Document.new(doc.text, doc.version, analysis)
       end
 
@@ -252,18 +259,10 @@ module AxumDsl
 
       # The diagnostic's line text is what the UTF-16 columns are counted in.
       def lsp_diagnostic(analysis, diag)
-        text = analysis.line_text(diag.line)
-        {
-          range: {
-            start: { line: diag.line - 1, character: Position.to_lsp(text, diag.col) },
-            end: { line: diag.line - 1, character: Position.to_lsp(text, diag.end_col) }
-          },
-          severity: diag.severity,
-          source: "axum_dsl",
-          code: diag.code,
-          message: diag.message,
-          data: { suggestions: diag.suggestions }
-        }.compact
+        R2rCore::Lsp::Diagnostics.from_position(text: analysis.line_text(diag.line), line: diag.line, col: diag.col,
+                                                end_col: diag.end_col, severity: diag.severity, source: "axum_dsl",
+                                                code: diag.code, message: diag.message,
+                                                data: { suggestions: diag.suggestions })
       end
 
       # -- requests -----------------------------------------------------------------------------------------
@@ -276,7 +275,8 @@ module AxumDsl
         return doc.analysis if doc
 
         path = uri_to_path(uri)
-        Analysis.new(path, Sources[path] || File.read(path, encoding: "UTF-8"), root: @roots.find(path))
+        text = Sources[path] || File.read(path, encoding: "UTF-8")
+        Analysis.new(path, text, root: AxumSource.root_for(@roots, path, text))
       rescue SystemCallError
         nil
       end
@@ -304,6 +304,31 @@ module AxumDsl
 
         position = params["position"] || {}
         guarded([]) { Definition.references(analysis, position["line"].to_i, position["character"].to_i) }
+      end
+
+      def document_symbol(params)
+        analysis = analysis_for(params.dig("textDocument", "uri"))
+        return [] if analysis.nil?
+
+        guarded([]) { Outline.for(analysis) }
+      end
+
+      def inlay_hint(params)
+        analysis = analysis_for(params.dig("textDocument", "uri"))
+        return [] if analysis.nil?
+
+        range = params["range"] || {}
+        start_line = range.dig("start", "line").to_i
+        end_line = range.dig("end", "line") || analysis.lines.size
+        guarded([]) { InlayHints.for(analysis, start_line, end_line.to_i) }
+      end
+
+      def code_action(params)
+        uri = params.dig("textDocument", "uri")
+        analysis = analysis_for(uri)
+        return [] if analysis.nil?
+
+        guarded([]) { CodeActions.for(analysis, uri, params["range"]) { |a, d| lsp_diagnostic(a, d) } }
       end
 
       def completion(params)

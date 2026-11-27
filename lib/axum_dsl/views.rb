@@ -1,5 +1,8 @@
 # frozen_string_literal: true
 
+require "erb"
+require_relative "tag_attrs"
+
 module AxumDsl
   # The view language: a view is a `.html` file beside the DSL file, read at compile time and compiled into
   # the emitted Rust, so the crate carries no template and no template engine -- that is what separates a
@@ -43,7 +46,8 @@ module AxumDsl
             "(the token of `use_layer :csrf`, written into a form's `authenticity_token`) or " \
             "`{{ asset_path \"campfire.css\" }}` (the fingerprinted path of a file under a `static ... " \
             "digest: true` mount) or `{{ rails_signed_id user_id, purpose: \"user/avatar\", secret: :secret_key }}` " \
-            "(the Rails signed id of an integer local)"
+            "(the Rails signed id of an integer local), `{% link_to \"/path\", class: \"btn\" %}...{% endlink_to %}` " \
+            "(an `<a>` whose `href` is written last) or `{% form_with url: \"/path\", method: \"post\" %}...{% endform_with %}` (a `<form>`)"
     # No loop variable in sight: the scope a marker is read in when it is not inside a `{% for %}`.
     NO_SCOPE = { open: [], closed: [] }.freeze
     # A loop variable: a new snake_case name.
@@ -81,8 +85,11 @@ module AxumDsl
     # built, not a views/ folder beside the fragment. Every other relative path (use_dsl, rust_file, file,
     # openapi) resolves against the fragment that names it; only views are server-relative.
     def self.folder(path)
-      File.realpath(File.dirname(File.expand_path(path)))
+      File.realpath(R2rCore::Layout.app_root(R2rCore::Layout::AXUM, path))
     end
+
+    # The views folder when `set :views` names none: `views` beside a legacy root, `app/views` in a tree.
+    def self.default_dir(path) = R2rCore::Layout.folder(R2rCore::Layout::AXUM, path, :views)
 
     # The path of a view relative to the DSL file, from the name a `render`/`set :layout` names and the
     # folder `set :views` gives. Nil when the name carries an extension that is not `.html`. `bad` raises in
@@ -249,6 +256,7 @@ module AxumDsl
       out = segments # the list a segment is added to: segments, or the body of the innermost open loop
       frames = []    # one frame per open `{% for %}` or `{% if %}`: { kind:, out:, seg:, else: }
       scope = { open: [], closed: [] } # the loop variables in scope, and those whose loop has ended
+      helpers = [] # one entry per open `{% link_to %}` or `{% form_with %}`: { name:, line:, depth: }
       buf = +""
       flush = lambda do
         next if buf.empty?
@@ -270,6 +278,15 @@ module AxumDsl
           end
           if seg["kind"] == "yield_region" && !frames.empty?
             bad.call("#{rel}:#{line}: `{{ yield :#{seg['name']} }}` is a layout's region, written once; it cannot sit inside a `{% for %}`, a `{% if %}` or a `{% content_for %}`")
+          end
+          if seg["kind"] == "image_tag"
+            # not one segment: the tag's text around the fingerprinted path, which is an `asset` segment
+            buf << seg["pre"]
+            flush.call
+            out << seg["asset"]
+            buf << seg["post"]
+            i = close + 2
+            next
           end
           out << seg
           i = close + 2
@@ -300,7 +317,29 @@ module AxumDsl
             frames << { kind: "if", out: out, seg: seg, else: false }
             out = seg["then"]
             i = close + 2
+          elsif directive.match?(/\A(link_to|form_with|button_to)(\s|\z)/)
+            # Text expansion: the open tag is written here and re-read from `open`, so a `{{ }}` in a value is
+            # tokenised as any other escaped local. No segment, no emitter change.
+            name = directive[/\A\w+/]
+            expansion = tag_helper_open(name, text[(open + 2)...close].strip.delete_prefix(name), rel, line, bad: bad)
+            helpers << { name: name, line: line, depth: frames.size }
+            text = text[0, open] + expansion + text[(close + 2)..]
+            i = open
+          elsif directive == "endlink_to" || directive == "endform_with" || directive == "endbutton_to"
+            name = directive.delete_prefix("end")
+            helper = helpers.last
+            if helper.nil?
+              bad.call("#{rel}:#{line}: `{% #{directive} %}` here has no `{% #{name} %}` before it")
+            elsif helper[:name] != name
+              bad.call("#{rel}:#{line}: `{% #{directive} %}` here closes the `{% #{helper[:name]} %}` of line #{helper[:line]}; close that with `{% end#{helper[:name]} %}` first")
+            elsif helper[:depth] != frames.size
+              bad.call("#{rel}:#{line}: `{% #{directive} %}` here is inside a `{% for %}`, `{% if %}` or `{% content_for %}` that the `{% #{name} %}` of line #{helper[:line]} is not in; close both in the same block")
+            end
+            helpers.pop
+            buf << { "link_to" => "</a>", "form_with" => "</form>", "button_to" => "</button></form>" }[name]
+            i = close + 2
           elsif directive.match?(/\Acontent_for(\s|\z)/)
+
             seg = content_for_directive(directive, rel, line, frames, bad: bad)
             flush.call
             out << seg
@@ -376,15 +415,20 @@ module AxumDsl
           else
             bad.call("#{rel}:#{line}: `{% #{directive} %}` is not a directive: the only directives are " \
                      "`{% raw %}`, `{% endraw %}`, `{% args %}`, `{% for %}`, `{% endfor %}`, `{% if %}`, " \
-                     "`{% else %}`, `{% endif %}`, `{% content_for %}` and `{% endcontent_for %}`. #{FORMS}")
+                     "`{% else %}`, `{% endif %}`, `{% content_for %}`, `{% endcontent_for %}`, `{% link_to %}`, " \
+                     "`{% endlink_to %}`, `{% form_with %}`, `{% endform_with %}`, `{% button_to %}` and `{% endbutton_to %}`. #{FORMS}")
           end
         end
       end
       buf << text[i..text.length] if i < text.length
       flush.call
+      unless helpers.empty?
+        bad.call("#{rel}:#{helpers.last[:line]}: this `{% #{helpers.last[:name]} %}` is never closed; it ends with `{% end#{helpers.last[:name]} %}`")
+      end
       unless frames.empty?
         frame = frames.last
         seg = frame[:seg]
+
         if frame[:kind] == "content_for"
           bad.call("#{rel}:#{seg['line']}: this `{% content_for :#{seg['name']} %}` is never closed; a region ends with `{% endcontent_for %}`")
         elsif frame[:kind] == "if"
@@ -397,6 +441,131 @@ module AxumDsl
         end
       end
       segments
+    end
+
+    # The attributes `{% link_to %}` and `{% form_with %}` take besides `aria:` and `data:` (plain attributes of the tag).
+    TAG_HELPER_OPTIONS = %w[class id title style role target rel tabindex name hidden].freeze
+    FORM_WITH_OPTIONS = (%w[url method multipart accept_charset] + TAG_HELPER_OPTIONS).freeze
+    FORM_METHODS = %w[post get dialog].freeze
+    # `{% button_to %}` takes the verbs Rails writes: get is the form's own method, the rest ride a hidden `_method`.
+    BUTTON_TO_METHODS = %w[post get patch put delete].freeze
+
+    # One double-quoted string at the start of `s`: [inner, rest] or nil. A whole `{{ ... }}` marker may sit in it and
+    # hold quotes of its own, so the closing quote is found by skipping markers rather than by `"[^"]*"`.
+    def self.scan_tag_string(s)
+      return nil unless s.start_with?('"')
+
+      j = 1
+      while j < s.length
+        if s[j, 2] == "{{"
+          stop = s.index("}}", j + 2)
+          return nil unless stop
+
+          j = stop + 2
+        elsif s[j] == '"'
+          return [s[1...j], s[(j + 1)..]]
+        else
+          j += 1
+        end
+      end
+      nil
+    end
+
+    # `{% link_to "/path", class: "btn", data: { turbo_frame: "x" } %}` and `{% form_with url: "/path", method: "post" %}`
+    # as the open tag Rails' helper writes, as text: `<a class="btn" data-turbo-frame="x" href="/path">` (href last, the
+    # other attributes in the order given) or `<form action="/path" method="post">`. `rest` is the directive's text after
+    # its name, with any `@` unmangled. A `{{ }}` marker in a value is kept as it is, so the parser reads it afterwards.
+    def self.tag_helper_open(name, rest, rel, line, bad:)
+      usage = case name
+              when "link_to" then "`{% link_to \"/path\", class: \"btn\", data: { turbo_frame: \"x\" } %}`"
+              when "button_to" then "`{% button_to \"/path\", method: \"delete\", class: \"btn\", data: { turbo_confirm: \"Sure?\" } %}`"
+              else "`{% form_with url: \"/path\", method: \"post\", class: \"x\" %}`"
+              end
+      fail_with = ->(why) { bad.call("#{rel}:#{line}: `#{name}` #{why}, as in #{usage}") }
+      allowed = { "link_to" => TAG_HELPER_OPTIONS, "button_to" => %w[method] + TAG_HELPER_OPTIONS, "form_with" => FORM_WITH_OPTIONS }[name]
+      s = rest.strip
+      path = nil
+      if name == "link_to" || name == "button_to"
+        path, s = scan_tag_string(s)
+        fail_with.call("takes the path as a double-quoted string first") unless path
+        s = s.strip
+        fail_with.call("has `#{s}` where `, name: value` belongs") unless s.empty? || s.start_with?(",")
+        s = s.delete_prefix(",").strip
+      end
+      pairs = []
+      until s.empty?
+        m = s.match(/\A([a-z_]+):\s*/)
+        fail_with.call("has `#{s}` where `name: value` belongs") unless m
+        key = m[1]
+        s = m.post_match
+        fail_with.call("gets `#{key}:` twice") if pairs.any? { |k, _| k == key }
+        fail_with.call("does not take `#{key}:` (it takes #{(allowed + %w[aria data]).join(', ')})") unless allowed.include?(key) || %w[aria data].include?(key)
+        if s.start_with?('"')
+          value, s = scan_tag_string(s)
+          fail_with.call("has a `\"` never closed in `#{key}:`") unless value
+        elsif s.match?(/\Atrue(?=[\s,]|\z)/) && %w[hidden multipart].include?(key)
+          value = true
+          s = s.delete_prefix("true")
+        elsif s.start_with?("{") && %w[aria data].include?(key)
+          value = []
+          s = s[1..].strip
+          until s.start_with?("}")
+            e = s.match(/\A([a-z_]+):\s*/)
+            fail_with.call("has `#{s}` where `name: \"text\"` belongs in `#{key}:`") unless e
+            v, s = scan_tag_string(e.post_match)
+            fail_with.call("`#{key}:` takes `name: \"text\"` pairs") unless v
+            value << [e[1], v]
+            s = s.strip
+            s = s[1..].strip if s.start_with?(",")
+            fail_with.call("has a `{` never closed in `#{key}:`") if s.empty?
+          end
+          s = s[1..]
+        else
+          fail_with.call("`#{key}:` takes a double-quoted string#{%w[hidden multipart].include?(key) ? ', or true' : ''}#{%w[aria data].include?(key) ? ', or a `{ name: \"text\" }` hash' : ''}")
+        end
+        pairs << [key, value]
+        s = s.strip
+        fail_with.call("has `#{s}` where `, name: value` belongs") unless s.empty? || s.start_with?(",")
+        s = s.delete_prefix(",").strip
+      end
+      if name == "form_with"
+        pairs = pairs.flat_map do |key, value|
+          case key
+          when "url" then [["action", value]]
+          when "accept_charset" then [["accept-charset", value]]
+          when "multipart" then value == true ? [["enctype", "multipart/form-data"]] : []
+          when "method"
+            unless FORM_METHODS.include?(value)
+              fail_with.call("takes `method:` #{FORM_METHODS.join(', ')} only; `#{value}` is written with `method: \"post\"` and a hand-written `<input type=\"hidden\" name=\"_method\" value=\"#{value}\">`")
+            end
+            [[key, value]]
+          else [[key, value]]
+          end
+        end
+      elsif name == "link_to"
+        pairs << ["href", path]
+      else
+        verb = pairs.assoc("method")&.last || "post"
+        unless BUTTON_TO_METHODS.include?(verb)
+          fail_with.call("takes `method:` #{BUTTON_TO_METHODS.join(", ")} only, not `#{verb}`")
+        end
+        pairs = pairs.reject { |k, _| k == "method" } << ["type", "submit"]
+        form = [["class", "button_to"], ["method", verb == "get" ? "get" : "post"], ["action", path]]
+      end
+      # A `{{ }}` marker is set aside while the attributes are written, so its quotes are not escaped.
+      held = []
+      keep = ->(str) { str.is_a?(String) ? str.gsub(/\{\{.*?\}\}/m) { |mk| held << mk; "\u0001#{held.size - 1}\u0001" } : str }
+      pairs = pairs.map { |k, v| [k, v.is_a?(Array) ? v.map { |a, b| [a, keep.call(b)] }.to_h : keep.call(v)] }
+      release = ->(str) { str.gsub(/\u0001(\d+)\u0001/) { held[$1.to_i] } }
+      attrs = release.call(TagAttrs.write(pairs))
+      if name == "button_to"
+        # Rails' `button_to`: the form carries `class="button_to"`, a verb other than get/post rides a hidden `_method`,
+        # and the options are the button's own attributes, `type="submit"` last.
+        form_attrs = release.call(TagAttrs.write(form.map { |k, v| [k, keep.call(v)] }))
+        hidden = %w[get post].include?(verb) ? "" : %(<input type="hidden" name="_method" value="#{verb}">)
+        return "<form#{form_attrs}>#{hidden}<button#{attrs}>"
+      end
+      "#{name == 'link_to' ? '<a' : '<form'}#{attrs}>"
     end
 
     # One `{% content_for :name %}`: an empty region segment whose body parse fills in. A region is written
@@ -630,6 +799,7 @@ module AxumDsl
       return partial(form, rel, line, scope, bad: bad) if form.match?(/\Apartial\s*:/)
       return { "kind" => "csrf", "line" => line } if form == "csrf_token"
       return asset_path_marker(form, rel, line, bad: bad) if form.match?(/\Aasset_path(\s|\z)/)
+      return image_tag_marker(form, rel, line, bad: bad) if form.match?(/\Aimage_tag(\s|\z)/)
       return t_marker(form, rel, line, scope, bad: bad) if form.match?(/\At\s+"/)
       return signed_global_id_marker(form, rel, line, scope, bad: bad) if form.match?(/\Arails_signed_global_id(\s|\z)/)
       return signed_id_marker(form, rel, line, scope, bad: bad) if form.match?(/\Arails_signed_id(\s|\z)/)
@@ -715,6 +885,79 @@ module AxumDsl
                  "is relative, without a leading / and without ..")
       end
       { "kind" => "asset", "name" => name, "line" => line }
+    end
+
+    # The options `{{ image_tag }}` takes besides `size:`, `aria:` and `data:`: plain attributes of an `<img>`.
+    IMAGE_TAG_OPTIONS = %w[alt class id title style role loading decoding width height hidden].freeze
+    IMAGE_TAG_VALUE = /"([^"]*)"|(-?\d+)/
+
+    # One `{{ image_tag "person-add.svg", size: 20, class: "colorize--black", aria: { hidden: "true" } }}`: Rails'
+    # `image_tag` of a file under the digest mount, written at compile time as the bytes Rails writes: the options in
+    # the order given (`aria:`/`data:` hashes as `aria-hidden="true"` in place, `_` becoming `-`), then `src`, then
+    # the `width`/`height` of `size:` (`20` or `"20x30"`), the tag closed with ` />`, every value escaped as Rails
+    # escapes it. Values are double-quoted strings or integers, literal; the file is checked as `asset_path` checks
+    # it. The marker is not one segment but the text around an `asset` segment: { "kind" => "image_tag", pre, asset, post }.
+    def self.image_tag_marker(form, rel, line, bad:)
+      usage = "as in `{{ image_tag \"person-add.svg\", size: 20, class: \"colorize--black\", aria: { hidden: \"true\" } }}` " \
+              "(a file under the digest mount, then options as `name: \"text\"` or `name: 7`, or `hidden: true`; `aria:` and `data:` take a " \
+              "`{ ... }` of the same, with a space before its closing brace; options: size, #{IMAGE_TAG_OPTIONS.join(', ')}, aria, data)"
+      rest = form.delete_prefix("image_tag").strip
+      m = rest.match(/\A"([^"]*)"/)
+      bad.call("#{rel}:#{line}: `image_tag` takes a file's path as a double-quoted string first, #{usage}") unless m
+      asset = asset_path_marker("asset_path \"#{m[1]}\"", rel, line, bad: bad)
+      rest = m.post_match
+      attrs = []
+      size = nil
+      seen = []
+      until rest.strip.empty?
+        m = rest.match(/\A\s*,\s*([a-z_]+):\s*/)
+        bad.call("#{rel}:#{line}: `image_tag` has `#{rest.strip}` where `, name: value` belongs, #{usage}") unless m
+        key = m[1]
+        rest = m.post_match
+        bad.call("#{rel}:#{line}: `image_tag` gets `#{key}:` twice") if seen.include?(key)
+        seen << key
+        if %w[aria data].include?(key)
+          h = rest.match(/\A\{([^{}]*)\}/)
+          bad.call("#{rel}:#{line}: `image_tag` `#{key}:` takes a `{ name: \"text\" }` hash closed by `}` (leave a space before the `}}` that ends the marker), #{usage}") unless h
+          rest = h.post_match
+          inner = h[1]
+          until inner.strip.empty?
+            e = inner.match(/\A\s*([a-z_]+):\s*#{IMAGE_TAG_VALUE}\s*(?:,|\z)/)
+            bad.call("#{rel}:#{line}: `image_tag` `#{key}:` holds `#{inner.strip}` where `name: \"text\"` belongs, #{usage}") unless e
+            attrs << ["#{key}-#{e[1].tr('_', '-')}", e[2] || e[3]]
+            inner = e.post_match
+          end
+          next
+        end
+        if key == "hidden"
+          t = rest.match(/\Atrue(?=[\s,]|\z)/)
+          bad.call("#{rel}:#{line}: `image_tag` `hidden:` takes `true`, #{usage}") unless t
+          rest = t.post_match
+          attrs << [key, true]
+          next
+        end
+        v = rest.match(/\A#{IMAGE_TAG_VALUE}/)
+        bad.call("#{rel}:#{line}: `image_tag` `#{key}:` takes a double-quoted string or an integer, #{usage}") unless v
+        rest = v.post_match
+        value = v[1] || v[2]
+        if key == "size"
+          dims = value.match(/\A(\d+)x(\d+)\z/)&.captures || (value.match?(/\A\d+\z/) ? [value, value] : nil)
+          bad.call("#{rel}:#{line}: `image_tag` `size:` is `20` or `\"20x30\"`, #{usage}") unless dims
+          size = dims
+        elsif IMAGE_TAG_OPTIONS.include?(key)
+          attrs << [key, value]
+        else
+          bad.call("#{rel}:#{line}: `image_tag` has no option `#{key}:`, #{usage}")
+        end
+      end
+      if size && seen.intersect?(%w[width height])
+        bad.call("#{rel}:#{line}: `image_tag` takes `size:` or `width:`/`height:`, not both")
+      end
+      pre = "<img#{TagAttrs.write(attrs)} src=\""
+      post = +'"'
+      post << %( width="#{size[0]}" height="#{size[1]}") if size
+      post << " />"
+      { "kind" => "image_tag", "pre" => pre, "asset" => asset, "post" => post }
     end
 
     # One `{{ rails_signed_id user_id, purpose: "user/avatar", secret: :secret_key }}`: the Rails 8 signed id

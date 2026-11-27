@@ -309,7 +309,7 @@ class TestDbModels < Minitest::Test
   end
 
   def test_the_route_scope_is_still_a_path_prefix
-    assert_equal({ path: [:str, true] }, AxumDsl.sig(:scope, :top)[:kw])
+    assert_equal({ path: [:str, false], as: [:snake, false], module: [:str, false] }, AxumDsl.sig(:scope, :top)[:kw])
     assert_equal %i[column lambda], AxumDsl.sig(:scope, :model)[:pos]
     assert_nil AxumDsl.sig(:scope, :controller)
   end
@@ -571,5 +571,126 @@ class TestDbModels < Minitest::Test
       assert_equal ["Room"], ir["models"].map { |m| m["name"] }
       assert_equal "rooms", ir["models"][0]["table"]
     end
+  end
+
+  # `enum` (docs/database.md, "Enums"): the symbols of an enum column lower to its integers, and each value is a scope.
+  ENUM_TABLES = <<~RB
+    database :sqlite, path: "x.db"
+
+    table :accounts do
+      field :id, :i64
+      field :name, :string
+      field :role, :i64
+      field :status, :i64
+      field :label, :string
+    end
+  RB
+
+  # Compiles one model Account (enums `role` and `status`) holding the statements; answers { statement name => sql }.
+  def enum_sql(statements, enums: "enum :role, %i[member administrator bot]\n  enum :status, { active: 0, deactivated: 1 }")
+    calls = statements.scan(/(?:query|execute) :(\w+)/).flatten
+    src = ENUM_TABLES + "model :Account, table: :accounts do\n  #{enums}\n#{statements}\nend\n" +
+          calls.map { |n| %(get "/#{n}" do\n  #{n}.to_s\nend\n) }.join
+    Dir.mktmpdir("models") do |dir|
+      file = File.join(dir, "models.axum.rb")
+      File.write(file, HEAD + src)
+      return AxumDsl.read(file)["queries"].to_h { |q| [q["name"], q["sql"]] }
+    end
+  end
+
+  # A database with no statement run is refused before the models are checked, so each enum source runs one.
+  ENUM_PROBE = "  query :probe, args: {}, returns: :i64 do where(id: 1).count end\n"
+  ENUM_PROBE_ROUTE = %(get "/probe" do\n  probe.to_s\nend\n)
+
+  def enum_refused(enums, text, extra: "", routes: "")
+    refused(ENUM_TABLES + "model :Account, table: :accounts do\n  #{enums}\n#{extra}#{ENUM_PROBE}end\n#{routes}#{ENUM_PROBE_ROUTE}", text)
+  end
+
+  def test_an_enum_symbol_is_its_integer_in_where_insert_and_update
+    sql = enum_sql(<<~RB)
+      query :sym, args: {}, returns: :i64 do where(role: :bot).count end
+      query :int, args: {}, returns: :i64 do where(role: 2).count end
+      query :syms, args: {}, returns: :i64 do where(role: [:member, :bot]).count end
+      query :ints, args: {}, returns: :i64 do where(role: [0, 2]).count end
+      query :neg, args: {}, returns: :i64 do where.not(role: :bot).count end
+      query :negi, args: {}, returns: :i64 do where.not(role: 2).count end
+      execute :add_sym, args: {} do insert!(name: "a", role: :administrator, status: :deactivated, label: "x") end
+      execute :add_int, args: {} do insert!(name: "a", role: 1, status: 1, label: "x") end
+      execute :set_sym, args: {} do where(id: 1).update(role: :bot) end
+      execute :set_int, args: {} do where(id: 1).update(role: 2) end
+    RB
+    assert_equal sql["int"], sql["sym"]
+    assert_equal sql["ints"], sql["syms"]
+    assert_equal sql["negi"], sql["neg"]
+    assert_equal sql["add_int"], sql["add_sym"]
+    assert_equal sql["set_int"], sql["set_sym"]
+    assert_includes sql["sym"], "role = 2"
+  end
+
+  def test_each_enum_value_is_a_scope_and_not_value_its_negation
+    sql = enum_sql(<<~RB)
+      query :a, args: {}, returns: :i64 do member.count end
+      query :a2, args: {}, returns: :i64 do where(role: 0).count end
+      query :b, args: {}, returns: :i64 do not_member.count end
+      query :b2, args: {}, returns: :i64 do where.not(role: 0).count end
+      query :c, args: {}, returns: :i64 do active.not_bot.where(name: "x").count end
+      query :c2, args: {}, returns: :i64 do where(status: 0).where.not(role: 2).where(name: "x").count end
+    RB
+    assert_equal sql["a2"], sql["a"]
+    assert_equal sql["b2"], sql["b"]
+    assert_equal sql["c2"], sql["c"]
+    registry(ENUM_TABLES + "model :Account, table: :accounts do\n  enum :role, %i[member administrator bot]\n  enum :status, { active: 0, deactivated: 1 }\n#{ENUM_PROBE}end\n#{ENUM_PROBE_ROUTE}") do |models|
+      assert_equal({ "member" => 0, "administrator" => 1, "bot" => 2 }, models.enum("Account", :role))
+      assert_equal %w[role status], models.enums("Account")
+      assert_nil models.enum("Account", :name)
+      assert_equal %w[member not_member administrator not_administrator bot not_bot active not_active deactivated not_deactivated], models.scope_names("Account")
+    end
+  end
+
+  def test_each_enum_value_derives_a_bool_expr_and_the_column_a_name_expr
+    src = ENUM_TABLES + <<~RB
+      record :Flags do
+        field :admin, :bool
+        field :role_name, :string
+      end
+
+      model :Account, table: :accounts do
+        enum :role, %i[member administrator bot]
+        query :flags, args: {}, returns: list(:Flags) do
+          select(admin: expr(:administrator?), role_name: expr(:role_name))
+        end
+      end
+
+      get "/flags" do
+        json(flags)
+      end
+    RB
+    read(src) do |ir, _file|
+      sql = ir["queries"].find { |q| q["name"] == "flags" }["sql"]
+      assert_includes sql, "CASE WHEN accounts.role = 1 THEN 1 ELSE 0 END"
+      assert_includes sql, "CASE accounts.role WHEN 0 THEN 'member' WHEN 1 THEN 'administrator' WHEN 2 THEN 'bot' ELSE '' END"
+      derived = ir["exprs"].select { |e| e["derived"] }.map { |e| [e["name"], e["type"], e["model"]] }
+      assert_equal [["member?", "bool", "Account"], ["administrator?", "bool", "Account"], ["bot?", "bool", "Account"], ["role_name", "string", "Account"]], derived
+    end
+  end
+
+  def test_an_enum_expr_clash_is_refused_in_either_order
+    # a hand-written name with `?` is not snake_case, so only `<column>_name` can clash with an expr written by hand
+    hand = %(expr :role_name, type: :string, sql: "1"\n)
+    enum_refused("#{hand}  enum :role, %i[member administrator]", "would derive the expr `role_name`, which is already an expr of the model")
+    enum_refused("enum :role, %i[member administrator]", "duplicate expr `role_name`, derived by enum :role", extra: "  #{hand}")
+  end
+
+  def test_an_enum_refuses_what_rails_would_not_accept
+    enum_refused("enum :role, %i[member bot]", "values: member, bot", extra: "  query :n, args: {}, returns: :i64 do where(role: :robot).count end\n", routes: %(get "/n" do\n  n.to_s\nend\n))
+    enum_refused("enum :name, %i[a b]", "enum :name of model \"Account\": column `name` is :string; an enum column is :i64")
+    enum_refused("enum :nope, %i[a b]", "enum :nope of model \"Account\": table `accounts` has no column `nope`")
+    enum_refused("enum :role, %i[a b]\n  enum :status, %i[a c]", "derive the scope `a`")
+    enum_refused("enum :role, %i[a a]", "gives `a` twice")
+    enum_refused("enum :role, %i[a b]\n  enum :role, %i[c d]", "is declared twice")
+    enum_refused("enum :role, %i[a count]", "`count` is a relation operation")
+    enum_refused("enum :role, %i[a b]", "already a scope of the model", extra: "  scope :a, -> { where(id: 1) }\n")
+    enum_refused("enum :role, %i[a b]", "`a` is already a scope of the model", extra: "  has_many :a, table: :accounts\n")
+    enum_refused("enum :role, []", "needs at least one value")
   end
 end

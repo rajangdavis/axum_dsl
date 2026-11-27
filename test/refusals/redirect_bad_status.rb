@@ -3,5 +3,5 @@ server "refuse", version: "0.1.0"
 set :port, 8080
 
 get "/x" do
-  redirect("/x", status: 200)
+  redirect_to("/x", status: 200)
 end

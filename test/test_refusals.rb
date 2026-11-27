@@ -27,7 +27,7 @@ class TestRefusals < Minitest::Test
   # A refusal fixture must never become a way to smuggle in a rule that also refuses something the
   # compiler accepts, so every example still has to compile.
   def test_every_example_still_compiles
-    Dir.glob(File.expand_path("../examples/*.axum.rb", __dir__)).sort.each do |file|
+    Dir.glob(File.expand_path("../examples/{*/config/application.rbst,split/split.axum.rb}", __dir__)).sort.each do |file|
       _out, err, status = Open3.capture3(RbConfig.ruby, EXE, file, "--check")
       assert status.success?, "#{file} should compile:\n#{err}"
     end

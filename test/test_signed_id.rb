@@ -29,7 +29,7 @@ class TestSignedId < Minitest::Test
     error.message
   end
 
-  def body(call = 'rails_signed_id(params[:token], purpose: "user/avatar", secret: :secret_key)')
+  def body(call = 'find_signed(params[:token], purpose: "user/avatar", secret: :secret_key)')
     <<~RB
       params :TokenPath do
         field :token, :string, in: :path
@@ -37,7 +37,7 @@ class TestSignedId < Minitest::Test
 
       get "/users/:token", params: :TokenPath do
         id = #{call}
-        return halt(404, "") if id.nil?
+        return render plain: "", status: :not_found if id.nil?
         text(id.to_s)
       end
     RB
@@ -117,7 +117,7 @@ class TestSignedId < Minitest::Test
   end
 
   def test_check_expiry_true_checks_the_expiry_and_emits_the_formatter
-    main = files(body('rails_signed_id(params[:token], purpose: "user/avatar", secret: :secret_key, check_expiry: true)')).fetch("src/main.rs")
+    main = files(body('find_signed(params[:token], purpose: "user/avatar", secret: :secret_key, check_expiry: true)')).fetch("src/main.rs")
     assert_includes main, ', "user/avatar", true)'
     assert_includes main, "fn axum_dsl_iso8601_ms(", "the verifier compares exp with the formatter the generator uses"
     assert_includes main, "if !check_expiry {", "without the keyword a non-null exp is still refused"
@@ -125,38 +125,38 @@ class TestSignedId < Minitest::Test
   end
 
   def test_check_expiry_must_be_written_out
-    message = refusal(body('rails_signed_id(params[:token], purpose: "user/avatar", secret: :secret_key, check_expiry: "yes")'))
+    message = refusal(body('find_signed(params[:token], purpose: "user/avatar", secret: :secret_key, check_expiry: "yes")'))
     assert_includes message, "`check_expiry:` is true or false"
   end
 
   def test_a_missing_secret_is_refused
-    message = refusal(body('rails_signed_id(params[:token], purpose: "user/avatar")'))
+    message = refusal(body('find_signed(params[:token], purpose: "user/avatar")'))
     assert_includes message, "needs `purpose:` and `secret:`"
   end
 
   def test_an_unknown_secret_is_refused
-    message = refusal(body('rails_signed_id(params[:token], purpose: "user/avatar", secret: :nope)'))
+    message = refusal(body('find_signed(params[:token], purpose: "user/avatar", secret: :nope)'))
     assert_includes message, "no setting `nope` is declared"
   end
 
   def test_an_optional_secret_is_refused
     head = "server \"signed\", version: \"0.1.0\"\nsetting :open_key, env: \"OPEN_KEY\", optional: true\n"
-    message = refusal(body('rails_signed_id(params[:token], purpose: "user/avatar", secret: :open_key)'), head: head)
+    message = refusal(body('find_signed(params[:token], purpose: "user/avatar", secret: :open_key)'), head: head)
     assert_includes message, "must name a required string setting"
   end
 
   def test_the_purpose_is_a_nonempty_string_literal
-    message = refusal(body('rails_signed_id(params[:token], purpose: :avatar, secret: :secret_key)'))
+    message = refusal(body('find_signed(params[:token], purpose: :avatar, secret: :secret_key)'))
     assert_includes message, "`purpose:` is a string literal"
   end
 
   def test_the_token_is_a_string
-    message = refusal(body("rails_signed_id(1, purpose: \"user/avatar\", secret: :secret_key)"))
+    message = refusal(body("find_signed(1, purpose: \"user/avatar\", secret: :secret_key)"))
     assert_includes message, "takes a token string"
   end
 
   def test_unknown_keywords_are_refused
-    message = refusal(body('rails_signed_id(params[:token], purpose: "user/avatar", secret: :secret_key, model: :user)'))
+    message = refusal(body('find_signed(params[:token], purpose: "user/avatar", secret: :secret_key, model: :user)'))
     assert_includes message, "unknown keyword `model:`"
   end
 
@@ -168,14 +168,14 @@ class TestSignedId < Minitest::Test
       end
 
       get "/a/:token", params: :TokenPath do
-        id = rails_signed_id(params[:token], purpose: "user/avatar", secret: :secret_key)
-        return halt(404, "") if id.nil?
+        id = find_signed(params[:token], purpose: "user/avatar", secret: :secret_key)
+        return render plain: "", status: :not_found if id.nil?
         text(id.to_s)
       end
 
       get "/b/:token", params: :TokenPath do
-        id = rails_signed_id(params[:token], purpose: "user/avatar", secret: :other_key)
-        return halt(404, "") if id.nil?
+        id = find_signed(params[:token], purpose: "user/avatar", secret: :other_key)
+        return render plain: "", status: :not_found if id.nil?
         text(id.to_s)
       end
     RB

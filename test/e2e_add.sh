@@ -1,15 +1,15 @@
 #!/bin/sh
-# L5 end to end for the axum service the DSL generates from examples/add.axum.rb: start it, speak
+# L5 end to end for the axum service the DSL generates from examples/add/config/application.rbst: start it, speak
 # HTTP to it, and check every route the example declares, plus the answers the generated extractors
 # give a bad request. Exit zero only when every check passed. Needs curl.
 # usage: sh test/e2e_add.sh [CRATE_DIR]      (default /tmp/add-out)
-# Build the crate first:  ruby exe/axum_dsl build examples/add.axum.rb -o /tmp/add-out
+# Build the crate first:  ruby exe/axum_dsl build examples/add/config/application.rbst -o /tmp/add-out
 set -eu
 
 dir=${1:-/tmp/add-out}
 host=127.0.0.1
-port=8080        # examples/add.axum.rb: `set :port, 8080`
-name=calculator  # examples/add.axum.rb: `server "calculator"` names the crate, so names this binary
+port=8080        # examples/add/config/application.rbst: `set :port, 8080`
+name=calculator  # examples/add/config/application.rbst: `server "calculator"` names the crate, so names this binary
 base="http://$host:$port"
 
 fail() { echo "FAIL: $1"; exit 1; }
@@ -85,7 +85,7 @@ trap 'exit 129' HUP
 # a reason to test somebody else's service.
 if listening; then
 	echo "FAIL: something is already listening on $host:$port, so the service under test cannot bind it."
-	echo "      examples/add.axum.rb fixes the port with \`set :port, 8080\`, and this test has no other."
+	echo "      examples/add/config/application.rbst fixes the port with \`set :port, 8080\`, and this test has no other."
 	echo "      Nothing was started by this test. Stop what holds $host:$port and run it again."
 	exit 1
 fi
@@ -215,7 +215,7 @@ fi
 # The deployment contract: the environment chooses the listener, and SIGTERM stops the service.
 # A second copy runs beside the first on another port (the first holds 8080, so this also shows PORT
 # beats `set :port`). Graceful shutdown is checked with a request in flight: GET /slow takes about 2 s
-# (examples/add.axum.rb runs `sleep 2`), SIGTERM arrives while it is running, and the request must still
+# (examples/add/config/application.rbst runs `sleep 2`), SIGTERM arrives while it is running, and the request must still
 # finish with 200 and its body, the listener must stop taking new connections, and the process must then
 # exit 0 (the old bare `axum::serve` died of the signal). The drain has no deadline; nothing here tests one.
 alt=$((20000 + $$ % 20000))

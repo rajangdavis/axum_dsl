@@ -10,8 +10,13 @@ module AxumDsl
     include RelationQueries
     include TypeGraph::Sites
 
-    def initialize(path, types: nil, graph: nil)
+    # `autoload_order:` is a test seam: a proc that takes the absolute paths a tree root autoloads (in the default order)
+    # and answers them in the order to load, so a test can prove the order does not change the crate.
+    def initialize(path, types: nil, graph: nil, autoload_order: nil)
       @path = path
+      @autoload_order = autoload_order
+      twin = R2rCore::Layout.twins(LAYOUT, path).find { |t| Lsp::Sources[t] || File.file?(t) }
+      raise CompileError, "#{path}: #{File.basename(twin)} is there too; two files that differ only in the suffix are ambiguous, so keep one" if twin
       @graph = graph # a TypeGraph when `axum_dsl graph` or the language server asks how the types derive
       @regexes = []
       @types = types # a TypeNames::Collector when `check --types` asks for the inferred types
@@ -22,7 +27,7 @@ module AxumDsl
       @binding_nodes = {}
       CompositeTypes::Opaque.reset # the types a binding owns are registered as this file's use_bindings are read
       text = Lsp::Sources[path] # an editor's unsaved buffer, when the language server is compiling it
-      res = text ? Prism.parse(text) : Prism.parse_file(path)
+      res = Lsp::Memo.parse(path, text)
       unless res.errors.empty?
         src = text || File.read(path, encoding: "UTF-8")
         raise CompileError, res.errors.map { |e|
@@ -32,6 +37,7 @@ module AxumDsl
       @program = res.value
       AxumDsl::SOURCE_FILES.clear
       AxumDsl.register_source(@program, path, AxumDsl.canon(path))
+      @source_programs = [@program] # every parsed file, for the finder pre-pass (relation_queries.rb add_finder_statements)
       @included = {} # use_dsl: absolute path of each fragment => "FILE:LINE" of the use_dsl that brought it in
     end
 
@@ -65,6 +71,12 @@ module AxumDsl
               "statics" => [], "serve_files" => [], "assets" => [], "layers" => [], "views" => nil, "layout" => nil,
               "database" => nil, "migrations" => nil, "records" => [], "tables" => [], "models" => [], "exprs" => [], "queries" => [],
               "cookies" => nil, "currents" => [], "builtins" => [], "sanitizers" => [], "cable" => nil }
+      # AXUM_DSL_PROFILE=1 builds the file as if it said `set :profile, true`, so one source builds with and without spans
+      # and no line of it moves (docs/cli.md "Profiling").
+      if ENV["AXUM_DSL_PROFILE"] == "1"
+        srv["profile"] = true
+        @flags["profile"] = true
+      end
       @helper_table = {}   # helpers compiled so far, in declaration order: name -> record
       @helper_decls = {}   # helper name -> its DSL node (for messages)
       helper_nodes = []
@@ -73,6 +85,7 @@ module AxumDsl
       cable_nodes = []
       law_nodes = []
       filters = []
+      deferred_includes = []
       # One declaration of the file, from this file or from a fragment use_dsl splices in at its line.
       declare = lambda do |n, p, k, b|
         next add_def(n, nil) if n.is_a?(Prism::DefNode) # a top-level def: a model or concern method any route may call
@@ -84,8 +97,17 @@ module AxumDsl
         when :helper then helper_nodes << [n, p, k, b]
         when :law then law_nodes << [n, p, k, b]
         when :controller then controller_decl(n, p, b, srv, route_nodes, declare)
-        when :model then model_decl(n, p, k, b, declare)
+        when :model then model_decl(n, p, k, b, declare, srv)
         when :concern then concern_decl(n, p, b, srv)
+        when :application_controller then application_controller_decl(n, b, declare)
+        when :include
+          if include_deferred?(p) # its concern may be declared further down: the filters keep this line's place, the include runs once the file is read
+            slot = FilterSlot.new([])
+            filters << slot
+            deferred_includes << [n, p, slot]
+          else
+            include_decl(n, p, declare)
+          end
         when :expr then add_expr(n, p, k, srv)
         when :flash then add_flash(n, k, srv)
         when :default_locale then default_locale_decl(n, p)
@@ -93,6 +115,7 @@ module AxumDsl
         when :cookies then add_cookies(n, k, srv)
         when :sanitizer then add_sanitizer(n, p, k, srv)
         when :current then current_nodes << [n, p, k, b]
+        when :rescue_from then rescue_from_decl(n, p, k, b, nil)
         when :view_local then view_local_decl(n, p, b)
         when :page_locals then page_locals_decl(n, b)
         when :layout_locals then layout_locals_decl(n, b)
@@ -114,19 +137,64 @@ module AxumDsl
         when :use_bindings then add_bindings(n, p, srv)
         when :cmd_fn then add_cmd(n, p, k, srv)
         when :script_fn then add_script(n, p, k, srv)
-        when :before, :not_found, :error then filters << [n, p, k, b]
+        when :before_action, :not_found, :error then filters << [n, p, k, b]
         when :resources then resources_decl(n, p, k, b, srv, route_nodes)
+        when :resource then resources_decl(n, p, k, b, srv, route_nodes, singular: true)
         when :scope then scope_decl(n, k, b, declare)
-        when :get, :post, :put, :patch, :delete, :options, :head then route_nodes << [n, prefixed_pos(p), k, b, nil]
+        when :namespace then scope_decl(n, { path: p[0].to_s, as: p[0], module: p[0].to_s }, b, declare)
+        when :get, :post, :put, :patch, :delete, :options, :head then route_nodes << [n, prefixed_pos(p), scoped_kw(k), b, nil]
         when :fragment then bad(n, "`fragment` is only written in a file use_dsl includes; this file is built directly")
+        when :application then bad(n, "`application ... do` is the one top-level call of the file that is built; nothing else is written beside it or inside it")
         else bad(n, "unexpected declaration `#{n.name}`")
         end
       end
-      nodes.each do |n|
-        next declare.call(n, nil, nil, nil) if n.is_a?(Prism::DefNode)
+      if nodes.size == 1 && nodes[0].is_a?(Prism::CallNode) && nodes[0].name == :application
+        # `application "name", version: "0.1.0" do ... end`: the file is one block, named as `server` names it, and
+        # the block holds what a file holds.
+        p, k, b = call(nodes[0], :top)
+        server_decl(nodes[0], p, k, srv)
+        each_child(b, :top) do |n, cp, ck, cb|
+          confine(n, "config/application.rbst", root: true)
+          declare.call(n, cp, ck, cb)
+        end
+      else
+        nodes.each do |n|
+          next declare.call(n, nil, nil, nil) if n.is_a?(Prism::DefNode)
 
-        p, k, b = call(n, :top)
-        declare.call(n, p, k, b)
+          confine(n, "config/application.rbst", root: true)
+          p, k, b = call(n, :top)
+          declare.call(n, p, k, b)
+        end
+      end
+      # A tree loads its models, controllers, routes and schema itself, after the root has said its own (so the root's filters come first).
+      autoload(srv, &declare)
+      until deferred_includes.empty?
+        batch = deferred_includes.shift(deferred_includes.size)
+        declared = (@controller_concerns || {}).map { |cname, c| DeclDag::Node.new(:concern, cname, [], c[:node], c) }
+        wanted = batch.map { |item| DeclDag::Node.new(:include, item[1][0].to_s, [[:concern, item[1][0].to_s]], item[0], item) }
+        order = DeclDag.sort(declared + wanted, cycle: ->(n, path) { bad(n.node, "include cycle: #{path.join(" -> ")}") },
+                                                unknown: lambda { |n, _kind, name|
+                                                  bad(n.node, "concern \"#{name}\" holds exprs, which a model includes: write `include :#{name}` inside a `model`") if @concern_nodes&.key?(name)
+                                                  known = (@controller_concerns || {}).keys
+                                                  bad(n.node, "`include :#{name}`: no controller concern of that name is declared (declared: #{known.join(", ")})", word: name, from: known)
+                                                })
+        order.select { |n| n.kind == :include }.each do |n|
+          saved = filters
+          filters = n.item[2].items
+          include_decl(n.item[0], n.item[1], declare)
+          filters = saved
+        end
+      end
+      unless filters.none? { |f| f.is_a?(FilterSlot) }
+        flatten = ->(list) { list.flat_map { |f| f.is_a?(FilterSlot) ? flatten.call(f.items) : [f] } }
+        filters = flatten.call(filters)
+      end
+      check_before_defs
+      order_params(srv)
+      helper_nodes = order_helpers(helper_nodes)
+      current_nodes = order_currents(current_nodes)
+      (@controller_concerns || {}).each do |cname, c|
+        bad(c[:node], "controller concern \"#{cname}\" is never included; add `include :#{cname}` at the top level") unless c[:included]
       end
       bad(@program, "the file names no server; add `server \"name\", version: \"0.1.0\"` or `set :name, \"name\"`") if srv["name"].nil?
       bad(@program, "the file names no version for `#{srv['name']}`; add `version: \"0.1.0\"` to `server` or `set :version`") if srv["version"].nil?
@@ -138,13 +206,16 @@ module AxumDsl
       check_layout(srv)
       check_listener(srv)
       check_cookies(srv)
-      check_database(srv)
       check_models(srv)
+      add_finder_statements(srv)
+      check_database(srv)
       check_attached(srv)
       check_relation_queries(srv)
+      check_callbacks(srv)
       announce_attached(srv)
       @helper_names = helper_nodes.map { |_n, p, _k, _b| p[0].to_s } # a record method may not call one
       check_queries(srv)
+      check_secure_lookups(srv)
       @helper_async = resolve_helper_async(helper_nodes, srv)
       @helper_blocks = helper_nodes.to_h { |_n, p, _k, b| [p[0].to_s, b] } # a cached route is refused when a helper it calls is not repeatable
       helper_nodes.each { |n, p, k, b| helper_decl(n, p, k, b, srv) }
@@ -157,11 +228,13 @@ module AxumDsl
       filters.each { |n, p, k, b| filter_decl(n, p, k, b, srv) }
       check_required_currents(srv)
       check_static_skips(srv)
+      check_skip_befores(srv)
       route_nodes.each do |n, p, k, b, verb|
         decl = route_decl(n, p, k, b, srv, verb: verb)
         srv["routes"] << decl
         (@route_decl_nodes ||= []) << [decl, n]
       end
+      announce_rescue(srv)
       cable_nodes.each { |n, p, k, b| add_cable(n, p, k, b, srv) } # after the routes, the currents and the queries it names
       srv["laws"] = []
       # Laws compile last, so the checked arithmetic and to_i runtime only they add is known: the release build has no
@@ -187,6 +260,7 @@ module AxumDsl
       srv["law_only_helpers"] = law_only_helpers
       srv["route_laws"] = true if @flags["route_laws"] # a law sends requests or runs a query: main's startup and router become functions
       srv["law_record_eq"] = true if @flags["law_record_eq"] # a law compares query results, so the records derive PartialEq
+      srv["app_error_class_name"] = true if @flags["app_error_class_name"] # a rescue clause read `e.class.name`
       srv["html_escape"] = true if @flags["html_escape"] # a body used h(...), so the crate gets the escaper
       srv["html_escape_into"] = true if @flags["html_escape_into"] # a view escaped a value into its buffer
       srv["transactions"] = true if @flags["transactions"] # a body opened a transaction, so the crate gets db_tx
@@ -198,7 +272,7 @@ module AxumDsl
       srv["sanitize_renderers"] = @flags["sanitize_renderers"] || {} # the Rust each one's attachment and sound partials compile to
       srv["editable_profiles"] = (@flags["editable_profiles"] || {}).keys.sort # the sanitizers a view named with `|editable`
       srv["required_current"] = true if @flags["required_current"] # a route read a `required:` current at its non-nil type
-      srv["flash_used"] = true if @flags["flash_used"] # a body called take_flash or redirect(..., notice:/alert:)
+      srv["flash_used"] = true if @flags["flash_used"] # a body called take_flash or redirect_to(..., notice:/alert:)
       # A file that calls `t` carries its locale functions; one that never does has no "i18n" key, so it emits as it always did.
       if @flags["i18n_used"] && !@flags["i18n_used"].empty?
         srv["i18n"] = Locales.ir(@flags["i18n_table"], @flags["i18n_used"])
@@ -212,39 +286,52 @@ module AxumDsl
       reject_unused_declarations(srv)
       warn_missing_module_fns(srv)
       check_unloaded_bindings(srv)
+      canonical_order(srv)
       srv
     end
 
     private
 
+    # The crate does not depend on the order a tree loaded its files in: queries by name, routes by (path, verb). The
+    # numbers the emitter derives from position (the DB_STATEMENTS index, route_N) follow from this order. Filters,
+    # layers, statics and serve_files keep their source order, which is semantic (the first filter runs first).
+    def canonical_order(srv)
+      srv["queries"].sort_by! { |q| q["name"].to_s }
+      srv["routes"].sort_by! { |r| [r["path"].to_s, r["method"].to_s] }
+    end
+
     # use_dsl "dsl/x.axum.rb": the declarations of a fragment, a file whose one top-level call is
     # `fragment do ... end`, spliced in at this line and yielded one by one as if written here. The path is
     # relative to the file that says use_dsl and stays inside the root's folder; a fragment may use_dsl another,
     # but no file is included twice.
-    def splice(node, rel, srv)
-      unless rel.end_with?(".axum.rb") && !rel.start_with?("/") && !rel.include?("\0") && !rel.split("/").include?("..")
-        bad(node, "use_dsl path must be relative, inside the DSL file's folder, without .., and end in .axum.rb")
+    def splice(node, rel, srv, autoload: false)
+      unless R2rCore::Layout.suffix(LAYOUT, rel) && !rel.start_with?("/") && !rel.include?("\0") && !rel.split("/").include?("..")
+        bad(node, "use_dsl path must be relative, inside the DSL file's folder, without .., and end in .axum.rb or .rbst")
       end
       dir = dir_of(node)
       full = File.expand_path(rel, dir)
       bad(node, "use_dsl file not found: #{rel} (looked in #{dir})") unless Lsp::Sources[full] || File.file?(full)
-      root = File.realpath(File.dirname(File.expand_path(@path)))
+      twin = R2rCore::Layout.twins(LAYOUT, full).find { |t| Lsp::Sources[t] || File.file?(t) }
+      bad(node, "use_dsl #{rel}: #{File.basename(twin)} is there too; two files that differ only in the suffix are ambiguous, so keep one") if twin
+      root = app_root
       real = File.file?(full) ? File.realpath(full) : full
       bad(node, "use_dsl file must stay inside #{root}") unless real.start_with?(root + File::SEPARATOR)
-      shown = File.dirname(@path) == "." ? real.delete_prefix(root + File::SEPARATOR) : File.join(File.dirname(@path), real.delete_prefix(root + File::SEPARATOR))
+      shown = shown_base == "." ? real.delete_prefix(root + File::SEPARATOR) : File.join(shown_base, real.delete_prefix(root + File::SEPARATOR))
       bad(node, "#{shown} is the file being built; it cannot be included") if real == File.realpath(File.expand_path(@path))
+      bad(node, "#{shown} is autoloaded in a tree; drop this use_dsl") if !autoload && autoloaded?(real)
       bad(node, "#{shown} is already included (by #{@included[real]})") if @included.key?(real)
-      @included[real] = "#{AxumDsl.file_of(node) || @path}:#{node.location.start_line}"
+      @included[real] = autoload ? "autoload" : "#{AxumDsl.file_of(node) || @path}:#{node.location.start_line}"
       text = Lsp::Sources[real] || File.read(real, encoding: "UTF-8")
       bad(node, "use_dsl file is not valid UTF-8: #{rel}") unless text.valid_encoding?
       bad(node, "use_dsl file is larger than #{MAX_RS_BYTES} bytes: #{rel}") if text.bytesize > MAX_RS_BYTES
-      res = Prism.parse(text)
+      res = Lsp::Memo.parse(real, text)
       unless res.errors.empty?
         raise CompileError, res.errors.map { |e|
           "#{shown}:#{e.location.start_line}:#{e.location.start_column + 1}: syntax error: #{e.message}#{heredoc_do_hint(e, text)}"
         }.join("\n")
       end
       AxumDsl.register_source(res.value, shown, real)
+      @source_programs << res.value
       srv["inputs"] << real
       top = res.value.statements.body
       unless top.size == 1 && top[0].is_a?(Prism::CallNode) && FILE_KINDS.include?(top[0].name)
@@ -254,33 +341,131 @@ module AxumDsl
       # A model or a controller file is that one declaration; a fragment's block holds what a file holds.
       return yield(top[0], pos, kw, blk) unless top[0].name == :fragment
 
-      each_child(blk, :top) { |n, p, k, b| yield n, p, k, b }
+      each_child(blk, :top) do |n, p, k, b|
+        confine(n, shown)
+        yield n, p, k, b
+      end
+    end
+
+    # In a tree the filters every request runs (`include`, `before_action` at the top level) are written in
+    # `application_controller do` only, so their order has one home: neither config/application.rb nor an included file holds them.
+    # `use_layer` (Rails' `config.middleware`) is the exception: config/application.rb is its Rails home (`root: true`), and an
+    # included file still may not hold one. The root's layers are read first (the root's own statements run before autoload), so
+    # they come before every declaration of `application_controller do`, the chain a legacy root gives with its use_layers above its includes.
+    def confine(node, shown, root: false)
+      return unless R2rCore::Layout.tree_root?(LAYOUT, @path) && node.is_a?(Prism::CallNode) && CONFINED.include?(AxumDsl.canonical(node.name))
+      return if root && AxumDsl.canonical(node.name) == :use_layer
+
+      bad(node, "a top-level `#{node.name}` is written in `application_controller do` " \
+                "(app/controllers/application_controller.rbst), not in #{shown}")
+    end
+
+    CONFINED = %i[include before_action use_layer].freeze
+    APPLICATION_CONTROLLER_CALLS = %i[include before_action use_layer not_found error].freeze
+    AUTOLOAD_ROLES = %i[models controllers].freeze
+    AUTOLOAD_FILES = %i[routes schema].freeze
+
+    # True when a tree loads this file itself: any DSL file under app/models or app/controllers, config/routes.rbst, db/schema.rbst (those two by their exact names).
+    def autoloaded?(real)
+      return false unless R2rCore::Layout.tree_root?(LAYOUT, @path)
+
+      rel = real.delete_prefix(app_root + File::SEPARATOR)
+      return true if AUTOLOAD_FILES.any? { |role| rel == LAYOUT.folders[role] } # only the plain names: autoload does not load a routes.axum.rb twin
+
+      AUTOLOAD_ROLES.any? { |role| rel.start_with?("#{LAYOUT.folders[role]}/") && R2rCore::Layout.suffix(LAYOUT, rel) }
+    end
+
+    # Loads every DSL file of a tree, as a use_dsl of each would: app/models (concerns included), app/controllers
+    # (application_controller.rb first), then config/routes.rb and db/schema.rb when present; each folder by path.
+    def autoload(srv, &declare)
+      return unless R2rCore::Layout.tree_root?(LAYOUT, @path)
+
+      root = app_root
+      files = AUTOLOAD_ROLES.flat_map do |role|
+        dir = File.join(root, LAYOUT.folders[role])
+        first = File.join(dir, "application_controller")
+        Dir.glob(File.join(dir, "**", "*")).select { |f| File.file?(f) && R2rCore::Layout.suffix(LAYOUT, f) }
+           .sort_by { |f| [R2rCore::Layout.strip_suffix(LAYOUT, f) == first ? 0 : 1, f] }
+      end
+      AUTOLOAD_FILES.each do |role|
+        f = File.join(root, LAYOUT.folders[role])
+        files << f if File.file?(f)
+      end
+      files = @autoload_order.call(files) if @autoload_order
+      files.each { |f| splice(@program, f.delete_prefix(root + File::SEPARATOR), srv, autoload: true, &declare) }
+    end
+
+    # `application_controller do ... end`, the one top-level call of app/controllers/application_controller.rbst in a tree: the
+    # declarations every controller shares, declared as if written at the top level, in the order written.
+    def application_controller_decl(node, blk, declare)
+      file = AxumDsl.real_file_of(node)
+      rel = file&.delete_prefix(app_root + File::SEPARATOR)
+      unless R2rCore::Layout.tree_root?(LAYOUT, @path) && rel && R2rCore::Layout.strip_suffix(LAYOUT, rel) == "app/controllers/application_controller"
+        bad(node, "`application_controller do` is the one top-level call of app/controllers/application_controller.rbst in a tree; it is not written anywhere else")
+      end
+      st = blk.body
+      return unless st
+
+      bad(st, "unsupported #{nodename(st)} in `application_controller` block") unless st.is_a?(Prism::StatementsNode)
+      st.body.each do |n|
+        unless n.is_a?(Prism::CallNode) && APPLICATION_CONTROLLER_CALLS.include?(AxumDsl.canonical(n.name))
+          what = n.is_a?(Prism::CallNode) ? "`#{n.name}`" : nodename(n)
+          bad(n, "#{what} is not written in `application_controller do`, which holds #{APPLICATION_CONTROLLER_CALLS.map { |c| "`#{c}`" }.join(", ")} " \
+                 "in the order they apply; routes and a controller's own filters go in `controller do`, shared defs in a `concern` it includes")
+        end
+        p, k, b = call(n, :top)
+        (@base_origins ||= {}.compare_by_identity)[n] = { "file" => rel, "line" => n.location.start_line, "base" => true } # filter_decl reads it, later
+        declare.call(n, p, k, b)
+      end
     end
 
     # The calls a file use_dsl includes may hold: `fragment` (anything a file holds: concerns, settings),
     # `model` (records, SQL, model methods), `concern` (the exprs several models share) and `controller` (routes and their filters).
-    FILE_KINDS = %i[fragment model concern controller].freeze
+    FILE_KINDS = %i[fragment model concern controller application_controller].freeze
 
     # The name of a `model do` or `controller do` that does not write one: the path of its file under `models/` or
-    # `controllers/` (the folder beside the file being built), camelized as Rails does, `::` between folders. A file
-    # elsewhere names its model or controller.
+    # `controllers/` (the folder beside the file being built), camelized as Rails does, `::` between folders. A
+    # controller file's last segment may end in `_controller`, dropped first (rooms_controller.rb is "Rooms", the
+    # controller `resources :rooms` looks for). A file elsewhere names its model or controller.
     def inferred_name(node, kind)
-      folder = "#{kind}s"
-      root = File.realpath(File.dirname(File.expand_path(@path)))
+      folder = R2rCore::Layout.folder(LAYOUT, @path, :"#{kind}s")
+      under = folder.split("/")
+      root = app_root
       file = AxumDsl.real_file_of(node) || File.realpath(File.expand_path(@path))
       rel = file.delete_prefix(root + File::SEPARATOR)
-      parts = rel.delete_suffix(".axum.rb").split(File::SEPARATOR)
-      unless rel != file && parts.size > 1 && parts[0] == folder && rel.end_with?(".axum.rb")
-        example = kind == :model ? 'models/room.axum.rb is "Room"' : 'controllers/accounts/bots.axum.rb is "Accounts::Bots"'
+      parts = R2rCore::Layout.strip_suffix(LAYOUT, rel).split(File::SEPARATOR)
+      unless rel != file && parts.size > under.size && parts.first(under.size) == under && R2rCore::Layout.suffix(LAYOUT, rel)
+        sfx = R2rCore::Layout.tree_root?(LAYOUT, @path) ? ".rbst" : ".axum.rb"
+        example = kind == :model ? "#{folder}/room#{sfx} is \"Room\"" : "#{folder}/accounts/bots#{kind == :controller && sfx == ".rbst" ? "_controller" : ""}#{sfx} is \"Accounts::Bots\""
         bad(node, "`#{kind} do` takes its name from a file under #{folder}/ (#{example}); this one is #{rel}, so name it: `#{kind} \"Name\" do`")
       end
-      name = parts.drop(1).map { |seg| seg.split("_").map(&:capitalize).join }.join("::")
+      segs = parts.drop(under.size)
+      segs[-1] = segs[-1].delete_suffix("_controller") if kind == :controller && segs[-1].end_with?("_controller") && segs[-1] != "_controller"
+      name = segs.map { |seg| seg.split("_").map(&:capitalize).join }.join("::")
       bad(node, "#{rel} does not name a #{kind} (#{name.inspect}); name the file in snake_case, or write `#{kind} \"Name\" do`") unless name.match?(CONTROLLER_NAME)
       name
     end
     # The folder of the file a node was read from: the root, or the fragment that holds it. A relative path in
     # a declaration (rust_file, file, openapi, use_dsl) resolves against it.
-    def dir_of(node) = File.realpath(File.dirname(AxumDsl.real_file_of(node) || File.expand_path(@path)))
+    # The root names paths against the app root (the folder above config/ in a tree, its own folder otherwise).
+    def dir_of(node)
+      file = AxumDsl.real_file_of(node) || File.expand_path(@path)
+      dir = File.realpath(File.dirname(file))
+      File.basename(file) == File.basename(@path) && dir == File.realpath(File.dirname(File.expand_path(@path))) ? app_root : dir
+    end
+
+    LAYOUT = R2rCore::Layout::AXUM
+
+    # The folder the paths a root writes resolve against: `Rails.root` for config/application.rb, else the root's folder.
+    def app_root = File.realpath(R2rCore::Layout.app_root(LAYOUT, File.expand_path(@path)))
+
+    # What a path in a message is shown relative to: the root's folder as written, or the folder above config/.
+    def shown_base
+      dir = File.dirname(@path)
+      return dir unless R2rCore::Layout.tree_root?(LAYOUT, @path)
+
+      dir == "." ? ".." : File.dirname(dir)
+    end
 
     # The "line" of a declaration for the IR and the source map, and its "file" when a fragment holds it.
     def located(node)
@@ -288,6 +473,138 @@ module AxumDsl
       line = node.location.start_line
       file && file != @path ? { "line" => line, "file" => file } : { "line" => line }
     end
+
+    # `rescue_from ActiveSupport::MessageVerifier::InvalidSignature, with: :a_def` or `rescue_from(Kind) { response }` in a controller
+    # (its actions) or a concern included at the top level (every action): the response a failure of that kind is answered with.
+    # What it is for each route is resolved when the route is lowered (attach_rescue_from).
+    def rescue_from_decl(node, pos, kw, blk, ctrl)
+      name = pos[0]
+      bad(node, "`rescue_from` takes `with: :a_def` or a block, not both") if kw[:with] && blk
+      bad(node, "`rescue_from #{name}` needs `with: :a_def` or a block that answers the request") unless kw[:with] || blk
+      kind = Body::Rescue::CLASSES.fetch(name)
+      kinds = kind == :standard_error ? Body::Rescue::GROUP : [kind]
+      ((@rescue_froms ||= {})[ctrl] ||= []) << { node: node, name: name, kinds: kinds, with: kw[:with], block: blk, ctrl: ctrl, used: false }
+    end
+
+    # The handlers a route gets: for each kind its body can raise, the `rescue_from` of its controller or of the top level
+    # (a concern) that names it, lowered once as a response body; and Rails' default for a RecordNotFound nothing answers
+    # (config.action_dispatch.rescue_responses: the app's `not_found` body, else a plain 404). A RecordNotUnique has no default
+    # in that table, so it stays what it was: the `error` filter, or a 500.
+    def attach_rescue_from(body, ctrl, srv)
+      raised = body["raises"].to_h
+      (@route_raises ||= []) << [ctrl, raised.keys]
+      return if raised.empty?
+
+      entries = ((@rescue_froms || {})[nil].to_a + (ctrl ? (@rescue_froms || {})[ctrl].to_a : []))
+      handled = []
+      found = []
+      entries.each do |e|
+        hit = e[:kinds].map { |k| Body::RAISE_KINDS.fetch(k) } & raised.keys
+        e[:used] = true unless hit.empty?
+        hit -= handled
+        next if hit.empty?
+
+        handler = (e[:lowered] ||= lower_rescue_handler(e, srv))
+        handled.concat(hit)
+        found << { "kinds" => hit, "line" => e[:node].location.start_line, "sources" => raised.slice(*hit), "handler" => handler }
+        body["request"] = (body["request"].to_a | handler["request"].to_a).sort unless handler["request"].to_a.empty?
+      end
+      if raised.key?("RecordNotFound") && !handled.include?("RecordNotFound")
+        found << { "kinds" => ["RecordNotFound"], "default" => true, "not_found" => !srv["not_found"].nil?, "sources" => raised.slice("RecordNotFound") }
+      end
+      body["rescue_from"] = found unless found.empty?
+    end
+
+    def lower_rescue_handler(entry, srv)
+      ctrl = entry[:ctrl]
+      handler = WebBody.new(BODY_SURFACE, @path, { "fields" => [] }, @regexes, srv["externs"], @flags, "rescue_from #{entry[:name]}", @binding_modules,
+                         @helper_table, srv["params"] + srv["records"], kind: :route)
+      handler.defs = defs_for(ctrl)
+      handler.controller = ctrl
+      handler.preludes = []
+      handler.controller_provides = {}
+      lowered =
+        if entry[:with]
+          defs = defs_for(ctrl)
+          node = defs[entry[:with].to_s] or
+            bad(entry[:node], "`rescue_from #{entry[:name]}, with: :#{entry[:with]}` names no def of #{ctrl || 'the top level'}", word: entry[:with].to_s, from: defs.keys)
+          handler.lower_action_def(node)
+        else
+          handler.lower(entry[:block])
+        end
+      unless lowered["type"] == "response"
+        bad(entry[:node], "a `rescue_from` handler answers the request: end it in a response such as `head :not_found` or `redirect_to(...)`, not in #{lowered['type']}")
+      end
+      bad(entry[:node], "a `rescue_from` handler cannot call a query or fail itself: it answers a failure that already happened") if lowered["fallible"] || lowered["uses_async"]
+      lowered
+    end
+
+    # Two `rescue_from` for one kind in a scope that sees both (one controller, or a controller and the top level) are refused, and so
+    # is one no action of its scope can raise the kind of.
+    def check_rescue_froms
+      all = (@rescue_froms || {}).sort_by { |ctrl, _| ctrl.to_s }.flat_map { |_, list| list }
+      all.each_with_index do |e, i|
+        all.first(i).each do |earlier|
+          next unless earlier[:ctrl] == e[:ctrl] || earlier[:ctrl].nil? || e[:ctrl].nil?
+
+          both = e[:kinds] & earlier[:kinds]
+          next if both.empty?
+
+          bad(e[:node], "two `rescue_from` for #{Body::RAISE_KINDS.fetch(both.first)}: this one and the one at line #{earlier[:node].location.start_line}" \
+                        "#{earlier[:ctrl] == e[:ctrl] ? '' : ' (a concern'"'"'s, which every controller has)'}; a failure has one answer")
+        end
+      end
+      all.each do |e|
+        next if e[:used]
+
+        scope = (@route_raises || []).select { |ctrl, _| e[:ctrl].nil? || ctrl == e[:ctrl] }.flat_map(&:last).uniq
+        can = scope.empty? ? "none of its actions can fail" : "they can raise #{scope.join(', ')}"
+        bad(e[:node], "`rescue_from #{e[:name]}`: no action of #{e[:ctrl] || 'any controller'} can raise #{e[:name]}; #{can}")
+      end
+    end
+
+    # N-RESCUE: for each route, the error kinds its body can raise, the call that raises each, and what answers
+    # them: a `rescue` (line), a `rescue_from` (line), Rails' default for a RecordNotFound, else the `error` filter or the generated 500.
+    def announce_rescue(srv)
+      check_rescue_froms
+      error = srv["error"]
+      answer = error ? "the `error` filter (line #{error['line']})" : "the generated 500"
+      (@route_decl_nodes || []).each do |decl, node|
+        body = decl["body"]
+        raises = body["raises"].to_h
+        rescued = body["rescued"].to_a
+        from = body["rescue_from"].to_a
+        next if raises.empty? && rescued.empty?
+
+        text = +"`#{decl['method'].upcase} #{decl['path']}` "
+        taken = rescued.map { |r| "#{r['kind']} (#{rescue_sources(r['sources'])}) at the `rescue` on line #{r['line']}" }.join("; ")
+        by_from = from.map do |f|
+          sources = f["sources"].to_h.values.flatten.uniq
+          via = f["default"] ? "Rails' default (#{f['not_found'] ? 'the `not_found` body' : 'a plain 404'})" : "the `rescue_from` on line #{f['line']}"
+          "#{f['kinds'].join(', ')} (#{rescue_sources(sources)}) by #{via}"
+        end.join("; ")
+        remaining = raises.reject { |kind, _| from.any? { |f| f["kinds"].include?(kind) } }
+        if remaining.empty?
+          label = [rescued.empty? ? nil : "`rescue`", from.empty? ? nil : "`rescue_from`"].compact.join(" or ")
+          text << "can raise only what a #{label} answers: #{[taken, by_from].reject(&:empty?).join('; ')}."
+        else
+          kinds = remaining.map { |kind, sources| "#{kind} (#{rescue_sources(sources)})" }.join("; ")
+          text << "can raise #{kinds}. #{answer.capitalize} answers each."
+          text << " A `rescue` answers #{taken}." unless rescued.empty?
+          text << " A `rescue_from` answers #{by_from}." unless from.empty?
+        end
+        text << " `later` blocks log theirs instead: #{body['later_raises'].keys.join(', ')}." unless body["later_raises"].to_h.empty?
+        Notify.add(@path, node, "N-RESCUE", text)
+      end
+    end
+
+    # The calls a notice names for one kind: the first few, then how many more.
+    def rescue_sources(sources)
+      shown = sources.first(RESCUE_SOURCES)
+      more = sources.size - shown.size
+      more.zero? ? shown.join(", ") : "#{shown.join(", ")}, and #{more} more"
+    end
+    RESCUE_SOURCES = 5
 
     # Where the earlier of two same-named declarations is, for a duplicate refused at the later one: " (first at
     # FILE:LINE)" when it is in another file of a use_dsl split, "" when both are in one file. `earlier` is its IR
@@ -305,11 +622,11 @@ module AxumDsl
     # Cargo.toml and the failure surfaces later as a missing crate in generated Rust. One bindings/
     # folder can serve several servers, so skip a file a sibling .axum.rb names.
     def check_unloaded_bindings(srv)
-      bdir = Bindings.dir_for(@path)
+      bdir = File.join(app_root, "bindings")
       return unless File.directory?(bdir)
 
       loaded = @bindings.each_value.map { |f| File.basename(f.path) }
-      dir = File.dirname(File.expand_path(@path))
+      dir = app_root
       Dir.glob(File.join(bdir, "*.rb")).sort.each do |path|
         base = File.basename(path)
         next if loaded.include?(base)
@@ -447,7 +764,7 @@ module AxumDsl
       name = pos[0]
       bad(node, "use_bindings :#{name} appears twice") if @bindings.key?(name)
       file = begin
-        Bindings.load(name, root: Bindings.dir_for(@path))
+        Bindings.load(name, root: File.join(app_root, "bindings"))
       rescue CompileError => e
         bad(node, "cannot load binding `#{name}`: #{e.message}")
       end
@@ -637,7 +954,7 @@ module AxumDsl
     end
 
     # current :user, returns: :User? do ... end: a per-request value (docs/sessions.md). The body is lowered like a
-    # route's, in declaration order, so it may read the currents above it; a route or a filter reads it with
+    # route's, in dependency order (order_currents), so it may read currents declared above or below it; a route or a filter reads it with
     # current(:user), and the compiled service computes it at most once per request.
     def current_decl(node, pos, kw, blk, srv)
       name = pos[0]
@@ -658,7 +975,7 @@ module AxumDsl
         nilable = ret["shape"] == "one" || ret["nilable"]
         bad(node, "current `#{name}` already returns #{TypeNames.display(ret['rtype'].to_sym)}; `required:` is for a nil-able current, `returns: :Record?` or a `:type?`") unless nilable
       end
-      body = Body.new(@path, { "fields" => [] }, @regexes, srv["externs"], @flags, "current `#{name}`", @binding_modules,
+      body = WebBody.new(BODY_SURFACE, @path, { "fields" => [] }, @regexes, srv["externs"], @flags, "current `#{name}`", @binding_modules,
                       @helper_table, srv["params"] + srv["records"], kind: :current).lower_current(blk, name, ret["rtype"].to_sym)
       entry = { "name" => name, **ret.except("bare"), "body" => body, **located(node) }
       if missing # the body yields the row or nil; the value is the row, and nil fails the request like `raise`
@@ -756,7 +1073,7 @@ module AxumDsl
 
     # flash cookie: "_campfire_session", notice: { notice_saved: "✓" }, alert: { room_not_found: "..." }: Rails' flash
     # as Campfire's port carries it, a suffix `.<key>` on a plain cookie's value (docs/sessions.md, "Flash"). The keys
-    # are every message the service can show; `redirect(path, notice: :key)` and `take_flash` name them.
+    # are every message the service can show; `redirect_to(path, notice: :key)` and `take_flash` name them.
     def add_flash(node, kw, srv)
       bad(node, "duplicate `flash`#{first_at(node, @flash_node)}; a service declares its messages once") if @flash_node
       @flash_node = node
@@ -855,6 +1172,7 @@ module AxumDsl
         { "file" => file, "sha256" => Digest::SHA256.hexdigest(sql), "sql" => sql }
       end
       srv["migrations"] = { "path" => rel, "files" => files, **located(node) }
+      @flags["migration_sql"] = files.map { |f| f["sql"] }.join("\n") # what Db::Unique reads to tell which writes can hit a UNIQUE index
       @migrations_node = node
     end
 
@@ -877,8 +1195,9 @@ module AxumDsl
           # A list of records is not a column: the query named by `from:` runs once per row, its arguments filled
           # from this row's fields of the same names (checked in check_queries, once every record is read).
           from = k[:from] or bad(n, "record field `#{fname}` is a list of #{elem}, which no column holds: name the query that fills it, `field :#{fname}, list(:#{elem}), from: :a_query`")
-          k.each_key { |key| bad(n, "`#{key}:` does not apply to a list field of a record; the only option is `from:`") unless key == :from }
+          k.each_key { |key| bad(n, "`#{key}:` does not apply to a list field of a record; the only options are `from:` and `only_if:`") unless key == :from || key == :only_if }
           field = { "name" => fname, "type" => ftype, "from" => from }
+          field["only_if"] = k[:only_if] if k[:only_if]
           note_field(n, field)
           fields << field
           next
@@ -913,7 +1232,7 @@ module AxumDsl
         bad(n, "#{owner} field `#{fname}` is a column, so its type is one of #{Db::COLUMNS.map { |t| ":#{t}" }.join(', ')}, not :#{ftype}#{hint}")
       end
       k.each_key do |key|
-        bad(n, "`from:` fills a list field; a column has none") if key == :from
+        bad(n, "`#{key}:` fills a list field; a column has none") if key == :from || key == :only_if
         bad(n, "`#{key}:` does not apply to a #{owner} field; the only option is `optional: true`, for a column that may be NULL") unless key == :optional
       end
       bad(n, "`optional: false` is the default; leave `optional:` out") if k[:optional] == false
@@ -1033,6 +1352,12 @@ module AxumDsl
             bad(node, "record `#{r['name']}`: query `#{sub['name']}` takes `#{aname}` as :#{atype}, but the column `#{aname}` is :#{col['type']}") unless col["type"] == atype
             bad(node, "record `#{r['name']}`: column `#{aname}` is optional, so it cannot be bound as an argument of `#{sub['name']}`") if col["optional"]
           end
+          if (guard = f["only_if"])
+            gcol = r["fields"].find { |x| x["name"] == guard && !x["from"] }
+            bad(node, "record `#{r['name']}`: field `#{f['name']}` has `only_if: :#{guard}`, and record `#{r['name']}` has no such column (its columns: #{r['fields'].reject { |x| x['from'] }.map { |x| x['name'] }.join(', ')})") unless gcol
+            bad(node, "record `#{r['name']}`: field `#{f['name']}` has `only_if: :#{guard}`, which must be a :bool column, not :#{gcol['type']}") unless gcol["type"] == "bool"
+            bad(node, "record `#{r['name']}`: column `#{guard}` is optional, so it cannot guard `#{f['name']}` with `only_if:`") if gcol["optional"]
+          end
           (@flags["used_queries"] ||= {})[sub["name"]] = true
           (@flags["queries_in_tx"] ||= {})[sub["name"]] = true
         end
@@ -1059,7 +1384,7 @@ module AxumDsl
           deps = Body.bare_reads(node, defs.keys).to_h { |d| [d, compile.call(d)] }
           sibling_types = deps.to_h { |d, m| [d, TypeNames.field_symbol(m)] }
           pending.pop
-          done[mname] = Body.new(@path, { "fields" => [] }, @regexes, srv["externs"], @flags, "record method `#{mname}` of #{r['name']}", @binding_modules, {})
+          done[mname] = WebBody.new(BODY_SURFACE, @path, { "fields" => [] }, @regexes, srv["externs"], @flags, "record method `#{mname}` of #{r['name']}", @binding_modules, {})
                             .lower_record_method(node, r, sibling_types, @helper_names.to_a)
         end
         r["methods"] = defs.keys.map { |m| compile.call(m) }
@@ -1115,8 +1440,7 @@ module AxumDsl
           ir = file.descriptor(fn)
           unless fn.rust
             shown = File.join("bindings", File.basename(file.path)) # bindings/words.rb, like other messages
-            body = Body.new(shown, { "fields" => [] }, @regexes, srv["externs"], @flags, nil, @binding_modules)
-            ir["body"] = body.lower_def(fn)
+            ir["body"] = R2rCore::Verbs.lower(lower_ctx(srv, shown), { slot: :binding, mode: :def, blk: fn, input: { "fields" => [] } })
           end
           srv["binding_fns"] << ir
         end
@@ -1246,11 +1570,11 @@ module AxumDsl
     # The crate's own files and folders: an asset at one of these paths, or under one, would overwrite what
     # Emit writes there (the crate manifest, the lock file, the sources, the build output, the provenance
     # map) or what a build records after it (the emitted-file manifest).
-    CRATE_OWNED = ["Cargo.toml", "Cargo.lock", "src", "target", CargoBuild::MAP, Manifest::NAME].freeze
+    CRATE_OWNED = ["Cargo.toml", "Cargo.lock", R2rCore::Toolchain::FILE, "src", "target", CargoBuild::MAP, Manifest::NAME].freeze
     def add_asset(node, srv, crate_path, real, text: nil)
       owned = crate_path.split("/").reject { |s| s.empty? || s == "." }.first
       if CRATE_OWNED.include?(owned)
-        bad(node, "#{crate_path} would overwrite #{owned}, which the emitted crate writes itself; give the asset another path (not Cargo.toml, Cargo.lock, src/, target/, #{CargoBuild::MAP} or #{Manifest::NAME})")
+        bad(node, "#{crate_path} would overwrite #{owned}, which the emitted crate writes itself; give the asset another path (not Cargo.toml, Cargo.lock, #{R2rCore::Toolchain::FILE}, src/, target/, #{CargoBuild::MAP} or #{Manifest::NAME})")
       end
       text ||= asset_text(real)
       bad(node, "#{crate_path} is larger than #{ASSET_MAX_BYTES} bytes") if text.bytesize > ASSET_MAX_BYTES
@@ -1470,7 +1794,7 @@ module AxumDsl
       subscribing = vars.dup
       subscribing["room"] = [:"struct:#{channel['member_of']['record']}", channel["member_of"]["record"]] if channel["member_of"]
       lower = lambda do |n, b, label, scope, ret, stream_for|
-        Body.new(@path, { "fields" => [] }, @regexes, srv["externs"], @flags, "channel #{name.inspect} #{label}", @binding_modules,
+        WebBody.new(BODY_SURFACE, @path, { "fields" => [] }, @regexes, srv["externs"], @flags, "channel #{name.inspect} #{label}", @binding_modules,
                  @helper_table, srv["params"] + srv["records"], kind: :cable).lower_cable(b, scope, ret, stream_for).merge("label" => label, **located(n))
       end
       calls.each do |n, p, _k, b|
@@ -1939,8 +2263,8 @@ module AxumDsl
     # Async is inferred: a function is async iff it calls an async function. A helper is async when its
     # body calls an async helper, rust_fn or binding function; the result is the fixpoint over the
     # helper-call graph. A cycle among async helpers is refused (an async function that calls itself
-    # would need `Box::pin`, which the DSL does not emit). A helper may only call helpers declared above
-    # it, so a real cycle is unreachable from a well-formed file; the guard stays as a backstop.
+    # would need `Box::pin`, which the DSL does not emit). order_helpers refuses a helper
+    # that reaches itself, so a real cycle is unreachable from a well-formed file; the guard stays as a backstop.
     def resolve_helper_async(helper_nodes, srv)
       names = helper_nodes.map { |_n, pos, _k, _b| pos[0] }
       node_for = helper_nodes.to_h { |n, pos, _k, _b| [pos[0], n] }
@@ -1984,6 +2308,67 @@ module AxumDsl
             "an async function in a cycle would need Box::pin, which the DSL does not emit. Break the cycle.")
       end
       async
+    end
+
+    # Where the filters of an `include` whose concern is declared further down belong: the include runs once the file is read.
+    FilterSlot = Struct.new(:items)
+
+    # Whether `include :Name` names a concern not read yet (a model concern, which holds exprs, is include_decl's to refuse).
+    def include_deferred?(pos)
+      name = pos[0].to_s
+      !(@controller_concerns || {}).key?(name) && !@concern_nodes&.key?(name)
+    end
+
+    # A nested params group may be declared below the group that holds it. Each group requires the groups its fields name; a name no
+    # group has, and a loop of groups, are refused. srv["params"] is reordered in place, so the groups lower in dependency order.
+    def order_params(srv)
+      refs = @params_refs or return
+      nodes = srv["params"].map do |g|
+        DeclDag::Node.new(:params, g["name"], (refs[g["name"]] || []).map { |_n, name| [:params, name] }.uniq, @params_nodes[g["name"]], g)
+      end
+      cycle = ->(n, path) { bad(n.node, "params `#{n.name}` reaches itself (#{path.join(" -> ")}); a nested object cannot loop") }
+      unknown = lambda do |n, _kind, name|
+        at = refs[n.name].find { |_nd, nm| nm == name }[0]
+        bad(at, "params `#{name}` is not declared; declare it", word: name, from: srv["params"].map { |g| g["name"] })
+      end
+      srv["params"].replace(DeclDag.sort(nodes, cycle: cycle, unknown: unknown).map(&:item))
+    end
+
+    # A helper requires the helpers its body calls, so it may be declared above them. A helper that reaches itself is refused.
+    def order_helpers(helper_nodes)
+      names = helper_nodes.map { |_n, pos, _k, _b| pos[0].to_s }
+      nodes = helper_nodes.map do |item|
+        n, pos, _k, blk = item
+        calls = []
+        walk_nodes(blk&.body) { |c| calls << [:helper, c.name.to_s] if c.is_a?(Prism::CallNode) && c.receiver.nil? && names.include?(c.name.to_s) }
+        DeclDag::Node.new(:helper, pos[0].to_s, calls.uniq, n, item)
+      end
+      cycle = ->(n, path) { bad(n.node, "helper `#{n.name}` reaches itself (#{path.join(" -> ")}); a helper cannot recurse") }
+      DeclDag.sort(nodes, cycle: cycle, unknown: ->(*) {}).map(&:item)
+    end
+
+    # A current requires the currents its body reads, as current(:name) or through a `reader:`. A name no current has stays for the body
+    # to refuse (Body#current_call).
+    def order_currents(current_nodes)
+      readers = {}
+      current_nodes.each { |_n, pos, kw, _b| readers[kw[:reader].to_s] = pos[0].to_s if kw[:reader] }
+      nodes = current_nodes.map do |item|
+        n, pos, _kw, blk = item
+        reads = []
+        walk_nodes(blk&.body) do |c|
+          next unless c.is_a?(Prism::CallNode) && c.receiver.nil?
+
+          arg = c.arguments&.arguments&.first
+          if c.name == :current && arg.is_a?(Prism::SymbolNode)
+            reads << [:current, arg.unescaped]
+          elsif readers.key?(c.name.to_s)
+            reads << [:current, readers[c.name.to_s]]
+          end
+        end
+        DeclDag::Node.new(:current, pos[0].to_s, reads.uniq, n, item)
+      end
+      cycle = ->(n, path) { bad(n.node, "current `#{n.name}` reaches itself (#{path.join(" -> ")}); a current cannot read itself") }
+      DeclDag.sort(nodes, cycle: cycle, unknown: ->(*) {}).map(&:item)
     end
 
     # Every node under `node`, for the async helper scan.
@@ -2044,6 +2429,16 @@ module AxumDsl
     # Each option has to make sense for the field's type, so `min:` on a string is refused here.
     LIST_TYPES = %w[string_list i64_list f64_list].freeze
 
+    # A field naming another params group. In a `params` group the name may be declared further down: it is kept for order_params, which
+    # refuses a name no group has and a loop. Another pool (a record's, say) still needs the name declared above.
+    def params_ref(node, label, name, pool, srv)
+      if @declaring_params && pool.equal?(srv["params"])
+        ((@params_refs ||= {})[@declaring_params] ||= []) << [node, name]
+      else
+        bad(node, "#{label} `#{name}` is not declared above this field; declare it first") unless pool.any? { |x| x["name"] == name }
+      end
+    end
+
     def field_options(node, field, opts, srv, pool = srv["params"], label = "params")
       type = field["type"]
       if type == "upload" # a file input: nil when no file was chosen, and nothing about its content is checked here
@@ -2054,7 +2449,7 @@ module AxumDsl
         return
       end
       if (oname = CompositeTypes.object_list_name(type)) # a list of another params struct, declared above
-        bad(node, "#{label} `#{oname}` is not declared above this field; declare it first") unless pool.any? { |x| x["name"] == oname }
+        params_ref(node, label, oname, pool, srv)
         bad(node, "`default:` does not apply to a list of objects") if opts.key?(:default)
         field["optional"] = true if opts[:optional]
         stray = opts.keys - %i[description optional min_items max_items]
@@ -2064,7 +2459,7 @@ module AxumDsl
         return
       end
       if type.match?(CAMEL) # a nested object: the other struct must be declared above, so schemas cannot loop
-        bad(node, "#{label} `#{type}` is not declared above this field; declare it first") unless pool.any? { |x| x["name"] == type }
+        params_ref(node, label, type, pool, srv)
         if opts.key?(:default)
           bad(node, "`default:` and `optional:` cannot be combined (a field with a default is always present)") if opts[:optional]
           bad(node, "`default:` does not apply to a nested object field")
@@ -2075,7 +2470,7 @@ module AxumDsl
         return
       end
       if (mname = CompositeTypes.object_map_name(type)) # a map of another params struct, declared above
-        bad(node, "#{label} `#{mname}` is not declared above this field; declare it first") unless pool.any? { |x| x["name"] == mname }
+        params_ref(node, label, mname, pool, srv)
       end
       field["optional"] = true if opts[:optional]
       %i[min max exclusive_min exclusive_max multiple_of].each do |key|
@@ -2284,10 +2679,12 @@ module AxumDsl
       bad(node, "`Upload` is the type of an :upload field in a body (`avatar.filename`, `avatar.store(...)`); name this params group something else") if pos[0] == "Upload"
       bad(node, "duplicate params `#{pos[0]}`#{first_at(node, srv["params"].find { |x| x["name"] == pos[0] })}") if srv["params"].any? { |x| x["name"] == pos[0] }
       fields = []
+      @declaring_params = pos[0]
       each_child(blk, :params) do |n, p, k, _b|
         bad(n, "duplicate field `#{p[0]}`") if fields.any? { |f| f["name"] == p[0] }
         field = { "name" => p[0], "type" => p[1].to_s }
         bad(n, "`from:` fills a list field of a `record` (docs/database.md); a params field is read from the request") if k.key?(:from)
+        bad(n, "`only_if:` guards a list field of a `record` (docs/database.md); a params field is read from the request") if k.key?(:only_if)
         bad(n, "`:time` is a column type of a `record` or a `table`; a params field is read from the request, so declare it :string") if field["type"] == "time"
         field["description"] = k[:description] if k[:description]
         field["in"] = k.delete(:in).to_s if k.key?(:in)
@@ -2321,6 +2718,7 @@ module AxumDsl
         note_field(n, field)
         fields << field
       end
+      @declaring_params = nil
       # A renamable form field can make two DSL names one wire key even when neither is a duplicate of the
       # other's name; check the key each field actually arrives as, from either side.
       wire_seen = {}
@@ -2336,12 +2734,12 @@ module AxumDsl
     # Names a helper cannot take: they would collide with something the generated crate defines, with a
     # response helper or statement the body language handles by name, or with a body built-in.
     RESERVED_HELPERS = %w[main check run_subprocess arith_error str_to_i str_to_int result rust setting
-                          file_text file_path entry entry_args json text html halt redirect status content_type
+                          file_text file_path entry entry_args json text html halt redirect_to status content_type
                           etag params raise Integer current cookie set_cookie delete_cookie random_token request_ip
-                          request_base_url request_path request_query request_method user_agent request_referrer turbo_frame_request? turbo_stream_request? transaction plain_text action_text_html request_body request_upload image_variant url_encode urlsafe_decode64 qr_code_svg opengraph_unfurl web_push webhook_post later active_storage_disk_path active_storage_verified_id active_storage_verified_key active_storage_direct_upload_url active_storage_disk_upload active_storage_key active_storage_blob_id rate_limited? respond cookie_header inline_disposition].freeze
+                          request_base_url request request_path request_query request_method user_agent request_referrer turbo_frame_request? turbo_stream_request? transaction respond_to plain_text action_text_html request_body request_upload image_variant url_encode urlsafe_decode64 qr_code_svg opengraph_unfurl web_push webhook_post later active_storage_disk_path active_storage_verified_id active_storage_verified_key active_storage_direct_upload_url active_storage_disk_upload active_storage_key active_storage_blob_id rate_limited? respond cookie_header inline_disposition].freeze
 
-    # helper :guard, args: [:string], returns: :string do |url| ... end. A helper is compiled in declaration
-    # order and may only call helpers declared above it, so recursion cannot happen. Types are never inferred.
+    # helper :guard, args: [:string], returns: :string do |url| ... end. Helpers are compiled in dependency
+    # order (order_helpers), and one that reaches itself is refused, so recursion cannot happen. Types are never inferred.
     # A nil-able argument (:string?) is Option<T> in Rust and follows the nil-able rules in the body.
     def helper_decl(node, pos, kw, blk, srv)
       name = pos[0]
@@ -2379,8 +2777,8 @@ module AxumDsl
 
         bad(p[:node], "helper `#{name}` block has keyword parameter `#{p[:name]}:` that `kw:` does not declare")
       end
-      body = Body.new(@path, { "fields" => [] }, @regexes, srv["externs"], @flags, "helper `#{name}`", @binding_modules,
-                      @helper_table.dup).lower_helper(blk, names, arg_types, ret, kw_body)
+      body = R2rCore::Verbs.lower(lower_ctx(srv), { slot: :helper, mode: :helper, blk: blk, label: "helper `#{name}`", input: { "fields" => [] },
+                                                    helpers: @helper_table.dup, sig: { names: names, types: arg_types, ret: ret, kw: kw_body } })
       @helper_decls[name] = node
       async = body["uses_async"]
       reason = async ? body["async_reason"] : nil
@@ -2406,8 +2804,9 @@ module AxumDsl
       end
       compile = lambda do |label, names, domains|
         types = domains.map { |d| HELPER_TYPES.fetch(:"#{d['type']}#{d['optional'] ? '?' : ''}") }
-        body = Body.new(@path, { "fields" => [] }, @regexes, srv["externs"], @flags, label, @binding_modules,
-                        @helper_table.dup, srv["params"] + srv["records"]).lower_helper(blk, names, types, :bool, [])
+        body = R2rCore::Verbs.lower(lower_ctx(srv), { slot: :law, mode: :helper, blk: blk, label: label, input: { "fields" => [] },
+                                                      helpers: @helper_table.dup, structs: srv["params"] + srv["records"],
+                                                      sig: { names: names, types: types, ret: :bool, kw: [] } })
         bad(node, "#{label} calls an async helper (#{body['async_reason']}); a law's body runs synchronously") if body["uses_async"]
         body
       end
@@ -2466,7 +2865,7 @@ module AxumDsl
         bad(ps, "a def takes plain required parameters only") if extra
       end
       name = node.name.to_s
-      bad(node, "def `#{name}` must be snake_case") unless name.match?(SNAKE)
+      bad(node, "def `#{name}` must be snake_case (a trailing `?` is Rails' predicate spelling)") unless name.delete_suffix("?").match?(SNAKE)
       table = ctrl ? ((@controller_defs ||= {})[ctrl] ||= {}) : (@global_defs ||= {})
       clash = table[name] || (ctrl && @global_defs&.[](name))
       bad(node, "duplicate def `#{name}`#{first_at(node, clash)}") if clash
@@ -2493,13 +2892,20 @@ module AxumDsl
         when :private then nil
         when :params then srv["params"] << params_decl(n, p, b, srv)
         when :helper, :law then declare.call(n, p, k, b) # a typed helper and a law are the file's, as at the top level
+        when :rescue_from then rescue_from_decl(n, p, k, b, name)
         when :view_local then view_local_decl(n, p, b, name)
         when :page_locals then page_locals_decl(n, b, name)
         when :layout_locals then layout_locals_decl(n, b, name)
-        when :before
-          bad(n, "a controller's filter names one of its defs, `before :#{p[0] || 'name'}`; a do ... end filter is a top-level one") if b || p[0].nil?
+        when :before_action
+          bad(n, "a controller's filter names one of its defs, `before_action :#{p[0] || 'name'}`; a do ... end filter is a top-level one") if b || p[0].nil?
           bad(n, "`only:` and `except:` both say which actions; give one") if k[:only] && k[:except]
-          filters << { "def" => p[0], "only" => k[:only], "except" => k[:except], "provides" => k[:provides], "node" => n }
+          bad(n, "`if:` and `unless:` both say when the filter runs; give one") if k[:if] && k[:unless]
+          bad(n, "`provides:` names the value a filter always sets, so it cannot take `if:` or `unless:`") if k[:provides] && (k[:if] || k[:unless])
+          filters << { "def" => p[0], "only" => k[:only], "except" => k[:except], "provides" => k[:provides], "guard" => filter_guard(k), "node" => n }
+        when :skip_before_action
+          bad(n, "`only:` and `except:` both say which actions; give one") if k[:only] && k[:except]
+          (@controller_skips ||= []) << { "ctrl" => name, "name" => p[0].to_s, "only" => k[:only]&.map(&:to_s), "except" => k[:except]&.map(&:to_s),
+                                          "node" => n, "actions" => actions }
         else # a route
           if (a = k[:action])
             bad(n, "duplicate action `#{a}` in #{name}#{first_at(n, actions[a])}") if actions[a]
@@ -2509,13 +2915,59 @@ module AxumDsl
           route_nodes << [n, p, k, b, nil]
         end
       end
-      filters.each do |f|
-        defs = defs_for(name)
-        bad(f["node"], "`before :#{f['def']}` names no def of #{name} or the top level", word: f["def"], from: defs.keys) unless defs.key?(f["def"])
+      (@before_checks ||= []) << [name, filters, actions] # the defs they name may be declared further down: check_before_defs
+    end
+
+    # `skip_before_action :name, only:, except:` in a controller: the base filter (a named top-level `before`) it steps aside for the routes of that
+    # controller, as Rails' skip_before_action. Checked once the filters are read; it compiles to the route `skip:` each route it reaches gets.
+    def check_skip_befores(srv)
+      named = srv["before"].filter_map { |f| f["name"]&.to_s }
+      (@controller_skips || []).each do |s|
+        unless named.include?(s["name"])
+          bad(s["node"], "`skip_before_action :#{s["name"]}` in #{s["ctrl"]}: no `before_action :#{s["name"]}` filter is declared" \
+                         "#{named.empty? ? "" : " (named filters: #{named.join(", ")})"}", word: s["name"], from: named)
+        end
+        (s["only"].to_a + s["except"].to_a).each do |a|
+          next if s["actions"].key?(a)
+
+          bad(s["node"], "#{s["ctrl"]} has no action `#{a}` (its actions: #{s["actions"].keys.join(", ")})", word: a, from: s["actions"].keys.map(&:to_s))
+        end
+      end
+    end
+
+    # The filters a controller's `skip_before_action` steps aside for the route of this action.
+    def controller_skips_for(ctrl, action)
+      (@controller_skips || []).select do |s|
+        s["ctrl"] == ctrl && (s["only"].nil? || s["only"].include?(action.to_s)) && (s["except"].nil? || !s["except"].include?(action.to_s))
+      end.map { |s| s["name"] }
+    end
+
+    # A controller's `before :name` and the `only:`/`except:` it lists, checked once the file is read: the def may be a top-level
+    # one declared after the controller. Each def is a node and each filter requires its def.
+    def check_before_defs
+      nodes = []
+      (@before_checks || []).each do |cname, fs, actions|
+        defs = defs_for(cname)
+        defs.each { |dname, dnode| nodes << DeclDag::Node.new(:def, "#{cname}.#{dname}", [], dnode, nil) }
+        fs.each_with_index do |f, i|
+          needs = [[:def, "#{cname}.#{f['def']}"]]
+          needs << [:def, "#{cname}.#{f["guard"][1]}"] if f["guard"] && f["guard"][1].is_a?(String)
+          nodes << DeclDag::Node.new(:before, "#{cname}.before#{i}", needs, f["node"], [cname, f, actions, defs])
+        end
+      end
+      cycle = ->(n, path) { bad(n.node, "def cycle: #{path.join(' -> ')}") }
+      unknown = lambda do |n, _kind, name|
+        cname, f, _actions, defs = n.item
+        missing = name.to_s.delete_prefix("#{cname}.")
+        bad(f["node"], "`before_action :#{f['def']}` names no def of #{cname} or the top level", word: f["def"], from: defs.keys) if missing == f["def"]
+        bad(f["node"], "`#{f["guard"][0]}: :#{missing}` names no def of #{cname} or the top level", word: missing, from: defs.keys)
+      end
+      DeclDag.sort(nodes, cycle: cycle, unknown: unknown).select { |n| n.kind == :before }.each do |n|
+        cname, f, actions, defs = n.item
         (f["only"].to_a + f["except"].to_a).each do |a|
           next if actions.key?(a.to_s) || defs.key?(a.to_s)
 
-          bad(f["node"], "#{name} has no action `#{a}` (its actions: #{actions.keys.join(', ')}; defs: #{defs.keys.join(', ')})",
+          bad(f["node"], "#{cname} has no action `#{a}` (its actions: #{actions.keys.join(', ')}; defs: #{defs.keys.join(', ')})",
               word: a.to_s, from: actions.keys.map(&:to_s) + defs.keys)
         end
       end
@@ -2529,22 +2981,35 @@ module AxumDsl
     # `has_many`, `has_one`, `belongs_to` and `scope` are the model's own: they are kept in @models, and check_models
     # resolves them against the tables and the other models once the whole file is read (nothing emits Rust from them).
     # `table:` names the declared table the model owns; it is required once the model declares one of those.
-    MODEL_CALLS = %i[has_many has_one has_one_attached belongs_to scope include].freeze
+    # The Rails callbacks a model does not have yet: refused by name rather than as an unknown call.
+    NOT_YET_CALLBACKS = %i[before_validation after_validation before_save around_save after_save around_create before_update around_update
+                           after_update before_destroy around_destroy after_destroy
+                           after_commit after_rollback].freeze
+    MODEL_CALLS = %i[has_many has_one has_one_attached belongs_to scope enum include has_secure_password before_create after_create after_create_commit
+                  after_update_commit after_destroy_commit after_save_commit].freeze
 
-    def model_decl(node, pos, kw, blk, declare)
+    def model_decl(node, pos, kw, blk, declare, srv)
       name = pos[0] || inferred_name(node, :model)
       bad(node, "a model is named like a Rails one: \"Room\" or \"Account::Bot\"") unless name.match?(CONTROLLER_NAME)
       bad(node, "duplicate model \"#{name}\"#{first_at(node, (@model_nodes ||= {})[name])}") if @model_nodes&.key?(name)
       (@model_nodes ||= {})[name] = node
+      bad(node, "model \"#{name}\" with `inherits_from:` takes the table of its parent; drop `table:`") if kw[:inherits_from] && kw[:table]
       model = { "name" => name, "table" => kw[:table], "associations" => [], "scopes" => [], **located(node) }
+      model["inherits_from"] = kw[:inherits_from] if kw[:inherits_from]
       (@models ||= {})[name] = model
       @declaring_model = name # a query or execute inside is a relation of this model
       each_child(blk, :model) do |n, p, k, b|
-        if n.is_a?(Prism::CallNode) && MODEL_CALLS.include?(n.name)
+        if n.is_a?(Prism::DefNode) && n.receiver
+          add_class_predicate(n, model, srv)
+        elsif n.is_a?(Prism::CallNode) && MODEL_CALLS.include?(n.name)
           case n.name
           when :scope then add_model_scope(n, model, p)
           when :has_one_attached then add_attached(n, model, p)
+          when :enum then add_enum(n, model, p, srv, k)
           when :include then add_include(n, model, p)
+          when :has_secure_password then add_secure_password(n, model, p, k)
+          when :before_create then add_before_create(n, model, p, b)
+          when :after_create, :after_create_commit, :after_update_commit, :after_destroy_commit, :after_save_commit then add_callback(n, model, p)
           else add_association(n, model, p, k)
           end
         else
@@ -2552,9 +3017,48 @@ module AxumDsl
         end
       end
       @declaring_model = nil
-      return unless model["table"].nil? && !(model["associations"].empty? && model["scopes"].empty?)
+      return unless model["table"].nil? && !model["inherits_from"] && !(model["associations"].empty? && model["scopes"].empty?)
 
       bad(node, "model \"#{name}\" declares associations or scopes, so it names its table: `model :#{name}, table: :a_declared_table`")
+    end
+
+    # `def self.banned?(ip) = exists?(ip_address: ip)` inside a model (docs/database.md, "Class predicates"): Rails' class method that
+    # asks one question of the table. It is read as a scalar bool `query` named `<model>_<predicate>_predicate`, whose parameters are
+    # the chain's locals (db/chain.rb) and take the type of the column they are compared with once the schema is known
+    # (check_relation_queries); a body calls it `Ban.banned?(request.remote_ip)` (body.rb class_predicate_call).
+    ClassPredicateBody = Struct.new(:body, :parameters)
+    def add_class_predicate(node, model, srv)
+      mname = node.name.to_s
+      bad(node, "a def takes no receiver (`def self.x?` is a class predicate of a model; write `def x` for anything else)") unless node.receiver.is_a?(Prism::SelfNode)
+      bad(node, "class method `#{mname}` of #{model["name"]} must end in `?`: only a class predicate is supported, `def self.#{mname}?(x) = exists?(column: x)`") unless mname.end_with?("?") && mname.delete_suffix("?").match?(SNAKE)
+      ps = node.parameters
+      bad(node, "class predicate `#{mname}` takes at least one parameter, the value it asks about") if ps.nil?
+      bad(ps, "class predicate `#{mname}` takes plain required parameters only") if [ps.optionals, ps.posts, ps.keywords].any? { |x| !x.empty? } || ps.rest || ps.keyword_rest || ps.block
+      bad(node, "class predicate `#{mname}` is empty; write one `exists?(column: value)` chain") unless node.body
+      bad(node.body, "class predicate `#{mname}` is one chain, `def self.#{mname}(x) = exists?(column: x)`") unless node.body.body.size == 1
+      params = ps.requireds.map { |r| r.respond_to?(:name) ? r.name.to_s : bad(r, "class predicate `#{mname}` takes plain parameter names") }
+      name = "#{model["name"].gsub("::", "_").gsub(/([a-z\d])([A-Z])/, "\\1_\\2").downcase}_#{mname.delete_suffix("?")}_predicate"
+      if (earlier = srv["queries"].find { |q| q["name"] == name })
+        bad(node, "`#{name}` is already declared by #{earlier["kind"] == "query" ? "a query" : "an execute"}#{first_at(node, @query_nodes[name])}")
+      end
+      add_statement(srv, node, name, "query", params.to_h { |p| [p, "string"] }, { "shape" => "scalar", "type" => "bool", "nilable" => false }, nil,
+                    ClassPredicateBody.new(node.body, nil))
+      infer = {}
+      walk_nodes(node.body) do |n|
+        infer[n.value.name.to_s] = n.key.unescaped if n.is_a?(Prism::AssocNode) && n.key.is_a?(Prism::SymbolNode) && n.value.is_a?(Prism::LocalVariableReadNode) && params.include?(n.value.name.to_s)
+      end
+      @relation_queries[name].merge!(locals: params, infer: infer)
+      ((@flags["class_predicates"] ||= {}))["#{model["name"]}.#{mname}"] = name
+    end
+
+    # `has_secure_password` / `has_secure_password :pin, validations: false` inside a model (docs/database.md, "Models"): the model keeps
+    # { "attribute", "validations" }; the `<attribute>_digest` column is checked once the whole file is read (check_secure_passwords), and
+    # the relations of the model read `password: arg(:x)` through it (db/chain.rb).
+    def add_secure_password(node, model, pos, kw)
+      bad(node, "model \"#{model["name"]}\" declares `has_secure_password` twice#{first_at(node, (@secure_nodes ||= {})[model["name"]])}") if model["secure_password"]
+      model["secure_password"] = { "attribute" => (pos[0] || "password").to_s, "validations" => kw.fetch(:validations, true),
+                                    "lookup" => kw[:lookup]&.to_s }.compact
+      (@secure_nodes ||= {})[model["name"]] = node
     end
 
     # `include :Timestamps` inside a model: the exprs of that concern are the model's. Whether the concern exists, whether the model's
@@ -2567,17 +3071,96 @@ module AxumDsl
       (@include_nodes ||= {})[[model["name"], name]] = node
     end
 
+    # `after_create :index_message` / `after_create_commit :receive_message` (and `after_update_commit`, `after_destroy_commit`, `after_save_commit`)
+    # inside a model (docs/database.md, "Callbacks"): the name of a statement that runs after every `insert!` (or `update`, `destroy`) of the model. Which statement, and how its arguments are bound, is checked once the whole file
+    # is read (check_callbacks); the call sites, where the statements are placed, are body.rb transaction_expr.
+    def add_callback(node, model, pos)
+      kind = node.name.to_s
+      name = pos[0].to_s
+      list = (model["callbacks"] ||= [])
+      bad(node, "model \"#{model["name"]}\" declares `#{kind} :#{name}` twice#{first_at(node, (@callback_nodes ||= {})[[model["name"], name]])}") if list.any? { |c| c["name"] == name }
+      list << { "kind" => kind, "name" => name, "at" => "#{AxumDsl.file_of(node) || @path}:#{node.location.start_line}" }
+      (@callback_nodes ||= {})[[model["name"], name]] = node
+    end
+
+    # `before_create { self.token ||= Random.uuid }` / `before_create -> { self.token = "x" }` inside a model (docs/database.md, "Callbacks"):
+    # every `insert!` / `insert` relation of the model fills the column in its VALUES (`||=` when the call does not list it, `=` always).
+    # The model keeps [{ "column", "op", "value", "node" }]: the value is a literal or `expr(:name)` node (db/chain.rb reads it in the relation's
+    # frame), or :now (Time.now) or :uuid (Random.uuid). Whether the column exists and takes the value is checked at the insert (Chain#fill_before_create).
+    def add_before_create(node, model, pos, blk)
+      body = pos[0] || blk
+      bad(node, "`before_create` takes a block or a lambda, not both") if pos[0] && blk
+      bad(node, "`before_create` needs a block: `before_create { self.token ||= Random.uuid }`") unless body
+      bad(body.parameters, "`before_create` takes no parameters") if body.parameters
+      st = body.body
+      stmts = st.is_a?(Prism::StatementsNode) ? st.body : [st].compact
+      bad(body, "`before_create` is empty; write `self.column ||= value` or `self.column = value`") if stmts.empty?
+      list = (model["before_create"] ||= [])
+      stmts.each do |s|
+        op, column, value =
+          case s
+          when Prism::CallOrWriteNode then s.receiver.is_a?(Prism::SelfNode) ? ["||=", s.read_name.to_s, s.value] : nil
+          when Prism::CallNode
+            s.receiver.is_a?(Prism::SelfNode) && s.name.end_with?("=") && s.name != :== && s.arguments&.arguments&.size == 1 ? ["=", s.name.to_s.chomp("="), s.arguments.arguments[0]] : nil
+          end
+        bad(s, "`before_create` holds `self.column ||= value` or `self.column = value` statements, got `#{s.slice}`") unless op
+        bad(s, "model \"#{model["name"]}\" `before_create` assigns `#{column}` twice") if list.any? { |c| c["column"] == column }
+        list << { "column" => column, "op" => op, "value" => before_create_value(value), "node" => s }
+      end
+    end
+
+    def before_create_value(v)
+      case v
+      when Prism::StringNode, Prism::IntegerNode, Prism::TrueNode, Prism::FalseNode then return v
+      when Prism::CallNode
+        if v.receiver.is_a?(Prism::ConstantReadNode) && v.arguments.nil?
+          return :now if v.receiver.name == :Time && v.name == :now
+          return :uuid if %i[Random SecureRandom].include?(v.receiver.name) && v.name == :uuid
+        end
+        return v if v.receiver.nil? && v.name == :expr
+      end
+      bad(v, "`before_create` sets a column to a literal, `Time.now`, `Random.uuid` or `expr(:name)`, got `#{v.slice}`; " \
+             "a method of the model has no counterpart here: declare an `expr` for it and write `self.column = expr(:name)`")
+    end
+
     # concern :Timestamps do expr ... end, or the one call of models/concerns/timestamps.axum.rb: the exprs several models share
-    # (docs/database.md, "Models"). It holds nothing but `expr`s; a model brings them in with `include :Timestamps`, and a relation
-    # of that model finds them by name.
+    # (docs/database.md, "Models"). A model brings them in with `include :Timestamps`, and a relation of that model finds them by name.
+    #
+    # A concern that holds anything but `expr`s is a controller concern (`before`, `def`, `helper`, `layout_locals`, `not_found`, ...,
+    # docs/controllers.md, "Concerns"). Its declarations are checked here and kept; `include :Authentication` at the top level declares them
+    # at that line, as if written there, so the order of the includes is the order of the filters (the layer order of ApplicationController).
+    # A concern holds one kind or the other, not both.
     def concern_decl(node, pos, blk, srv)
       name = pos[0].to_s
       bad(node, "a concern is named like a Rails one: \"Timestamps\"") unless name.match?(CONTROLLER_NAME)
       bad(node, "duplicate concern \"#{name}\"#{first_at(node, (@concern_nodes ||= {})[name])}") if @concern_nodes&.key?(name)
       (@concern_nodes ||= {})[name] = node
-      @declaring_concern = name
-      each_child(blk, :concern) { |n, p, k, _b| add_expr(n, p, k, srv) }
-      @declaring_concern = nil
+      items = []
+      each_child(blk, :concern) { |n, p, k, b| items << [n, p, k, b] }
+      exprs, rest = items.partition { |n, *| n.is_a?(Prism::CallNode) && n.name == :expr }
+      if rest.empty?
+        @declaring_concern = name
+        exprs.each { |n, p, k, _b| add_expr(n, p, k, srv) }
+        @declaring_concern = nil
+      else
+        bad(exprs.first[0], "concern \"#{name}\" holds `expr`s (a model's concern) and controller declarations; a concern holds one kind") unless exprs.empty?
+        (@controller_concerns ||= {})[name] = { node: node, items: items, included: nil }
+      end
+    end
+
+    # `include :Authentication` at the top level: the declarations of a controller concern, declared here (every controller has them,
+    # as ApplicationController's own). A model's `include` is add_include.
+    def include_decl(node, pos, declare)
+      name = pos[0].to_s
+      concern = (@controller_concerns ||= {})[name]
+      if concern.nil?
+        bad(node, "concern \"#{name}\" holds exprs, which a model includes: write `include :#{name}` inside a `model`") if @concern_nodes&.key?(name)
+        bad(node, "`include :#{name}`: no controller concern of that name is declared above (declared: #{@controller_concerns.keys.join(', ')})",
+            word: name, from: @controller_concerns.keys)
+      end
+      bad(node, "concern \"#{name}\" is included twice#{first_at(node, concern[:included])}") if concern[:included]
+      concern[:included] = node
+      concern[:items].each { |n, p, k, b| declare.call(n, p, k, b) }
     end
 
     # has_many / has_one / belongs_to inside a model: the keywords are checked against each other here, the names
@@ -2591,6 +3174,7 @@ module AxumDsl
       if kind == "belongs_to"
         %i[dependent through as].each { |key| bad(node, "#{who}: `#{key}:` applies to has_many and has_one, not belongs_to") if kw.key?(key) }
       end
+      default = kw.key?(:default) ? association_default(kw[:default], kind, who) : nil
       if kw[:through]
         other = %i[table model foreign_key as dependent].find { |key| kw.key?(key) }
         bad(node, "#{who}: `through:` takes its table and keys from the associations it goes through, so `#{other}:` does not apply") if other
@@ -2603,8 +3187,21 @@ module AxumDsl
         conditions = association_conditions(pos[1], who)
       end
       model["associations"] << { "name" => name, "kind" => kind, "through" => kw[:through], "dependent" => kw[:dependent]&.to_s,
-                                 "table" => kw[:table], "model" => kw[:model], "foreign_key" => kw[:foreign_key], "as" => kw[:as], "conditions" => conditions, **located(node) }
+                                 "table" => kw[:table], "model" => kw[:model], "foreign_key" => kw[:foreign_key], "as" => kw[:as], "conditions" => conditions, **(default ? { "default_current" => default } : {}), **located(node) }
       (@model_member_nodes ||= {})[[model["name"], name]] = node
+    end
+
+    # `belongs_to :creator, model: :User, default: -> { current(:user) }` (docs/database.md, "Callbacks"): the current's name. A call of an
+    # insert that leaves the foreign key out takes `current(:user).id` (body.rb query_call); only that lambda is read.
+    def association_default(lam, kind, who)
+      bad(lam, "#{who}: `default:` applies to belongs_to, not #{kind}") unless kind == "belongs_to"
+      stmts = lam.body.is_a?(Prism::StatementsNode) ? lam.body.body : []
+      call = stmts.size == 1 ? stmts[0] : nil
+      call = call.receiver if call.is_a?(Prism::CallNode) && call.name == :id && call.arguments.nil? && call.receiver
+      ok = lam.parameters.nil? && call.is_a?(Prism::CallNode) && call.receiver.nil? && call.name == :current && call.arguments&.arguments&.size == 1 &&
+           call.arguments.arguments[0].is_a?(Prism::SymbolNode)
+      bad(lam, "#{who}: `default:` is `-> { current(:name) }` (or `-> { current(:name).id }`), the request's current; got `#{lam.slice}`") unless ok
+      call.arguments.arguments[0].unescaped
     end
 
     # `has_one_attached :avatar` inside a model (docs/database.md, "Attachments"): the two associations it derives are declared
@@ -2631,6 +3228,67 @@ module AxumDsl
       (@attached_nodes ||= {})[[model["name"], name]] = node
       graph_attached_associations(model["name"], name, derived)
     end
+    # `enum :role, %i[member administrator bot]` / `enum :status, { active: 0, deactivated: 1 }` inside a model (docs/database.md,
+    # "Enums"): the values are kept ("enums"), and each derives the scopes `member` and `not_member`, declared here as if written
+    # ("derived"), and two exprs of the model: `administrator?` (bool, one per value) and `role_name` (string, the value's name). The column
+    # is checked against the tables once the whole file is read (check_enums); the symbols of
+    # `where(role: :bot)` are lowered by the relation (db/chain.rb enum_value). The values may be strings (`{ a: "a" }` or
+    # `%w[a b].index_by(&:itself)`, on a :string column): they are SQL literals and no `<column>_name` is derived. `prefix: :involved_in`
+    # (or `true`, the column name) puts the prefix on the scopes and predicates, `involved_in_a` / `not_involved_in_a`; the symbols stay bare.
+    def add_enum(node, model, pos, srv, kw = {})
+      column, values = pos
+      who = "enum :#{column} of model \"#{model['name']}\""
+      enums = (model["enums"] ||= [])
+      bad(node, "#{who} is declared twice") if enums.any? { |e| e["name"] == column }
+      bad(node, "#{who} needs at least one value") if values.empty?
+      strings = values.values.first.is_a?(String)
+      prefix = kw[:prefix] == true ? column : kw[:prefix]
+      scoped = values.keys.to_h { |v| [v, prefix ? "#{prefix}_#{v}" : v] } # value name => the name its scopes and predicate carry
+      sql = ->(x) { x.is_a?(String) ? "'#{x.gsub("'", "''")}'" : x.to_s }
+      derived = { "from" => "enum :#{column}", "at" => "#{AxumDsl.file_of(node) || @path}:#{node.location.start_line}" }
+      scoped.each_value do |v|
+        [v, "not_#{v}"].each do |scope|
+          who_scope = "#{who} would derive the scope `#{scope}`, which is already"
+          other = model["scopes"].find { |s| s["name"] == scope }
+          bad(node, "#{who_scope} #{other['derived'] ? "derived by #{other['derived']['from']} (two enums of a model may not derive the same scope)" : 'a scope of the model'}") if other
+          bad(node, "#{who_scope} an association of the model") if model["associations"].any? { |a| a["name"] == scope }
+          if Db::Models::OPERATIONS.include?(scope)
+            bad(node, "#{who} would derive the scope `#{scope}`: `#{scope}` is a relation operation (#{Db::Models::OPERATIONS.join(', ')}), which a scope would hide; name the value differently")
+          end
+        end
+      end
+      expr_names = scoped.values.map { |v| "#{v}?" }
+      expr_names << "#{column}_name" unless strings # a string column already reads the name
+      expr_names.each do |expr|
+        other = srv["exprs"].find { |e| e["model"] == model["name"] && e["name"].to_s == expr }
+        next unless other
+
+        bad(node, "#{who} would derive the expr `#{expr}`, which is already #{other["derived"] ? "derived by #{other["derived"]["from"]} (two enums of a model may not derive the same expr)" : "an expr of the model"}")
+      end
+      enums << { "name" => column, "values" => values, **(prefix ? { "prefix" => prefix.to_s } : {}), **derived }
+      values.each do |v, val|
+        derive_enum_expr(node, srv, model, "#{scoped[v]}?", "bool", "CASE WHEN {t}.#{column} = #{sql.call(val)} THEN 1 ELSE 0 END", derived)
+      end
+      unless strings
+        names = values.map { |v, int| "WHEN #{int} THEN '#{v.to_s.gsub("'", "''")}'" }.join(" ")
+        derive_enum_expr(node, srv, model, "#{column}_name", "string", "CASE {t}.#{column} #{names} ELSE '' END", derived)
+      end
+      values.each do |v, val|
+        { scoped[v] => "where(#{column}: #{val.inspect})", "not_#{scoped[v]}" => "where.not(#{column}: #{val.inspect})" }.each do |scope, body|
+          model["scopes"] << { "name" => scope, "params" => [], "body" => Prism.parse(body).value.statements, "derived" => derived, **located(node) }
+        end
+      end
+      (@enum_nodes ||= {})[[model["name"], column]] = node
+      graph_enum(model["name"], column, scoped.values, expr_names, derived)
+    end
+
+    # One expr an enum derives, the same record `expr :name, type:, sql:` in the model would make, plus "derived".
+    def derive_enum_expr(node, srv, model, name, type, sql, derived)
+      rec = { "name" => name, "type" => type, "sql" => sql, "of" => "t", "model" => model["name"], "derived" => derived, **located(node) }
+      srv["exprs"] << rec
+      (@expr_nodes ||= {}.compare_by_identity)[rec] = node
+    end
+
     # The lambda of `has_one :body_text, -> { where(name: "body") }, ...`: one `where` of `column: literal` pairs on the target
     # table, as { column => String | Integer | true | false } in the order written.
     def association_conditions(lam, who)
@@ -2665,7 +3323,9 @@ module AxumDsl
     def add_model_scope(node, model, pos)
       name, lam = pos
       who = "model \"#{model['name']}\" scope :#{name}"
-      bad(node, "#{who} is declared twice") if model["scopes"].any? { |s| s["name"] == name }
+      if (prior = model["scopes"].find { |s| s["name"] == name })
+        bad(node, prior["derived"] ? "#{who} is already a scope of the model, derived by #{prior["derived"]["from"]} at #{prior["derived"]["at"]}; name it differently" : "#{who} is declared twice")
+      end
       bad(node, "#{who}: `#{name}` is already an association of the model") if model["associations"].any? { |a| a["name"] == name }
       if Db::Models::OPERATIONS.include?(name)
         bad(node, "#{who}: `#{name}` is a relation operation (#{Db::Models::OPERATIONS.join(', ')}), which a scope would hide; name it differently")
@@ -2705,14 +3365,16 @@ module AxumDsl
       # A model's expr is its own, so the same name on two models is two exprs, and so is the same name in two concerns (a model that
       # includes both is refused); a concern's name may not be a top-level one, and a top-level name is taken once.
       earlier = srv["exprs"].find do |e|
-        next false unless e["name"] == name
+        next false unless e["name"].to_s == name.to_s
 
         if owner.key?("model") then e["model"] == owner["model"]
         elsif owner.key?("concern") then e["concern"] == owner["concern"] || !(e["model"] || e["concern"])
         else !e["model"]
         end
       end
-      bad(node, "duplicate expr `#{name}`#{first_at(node, earlier)}") if earlier
+      if earlier
+        bad(node, "duplicate expr `#{name}`#{first_at(node, earlier)}#{earlier["derived"] ? ", derived by #{earlier["derived"]["from"]}" : ""}")
+      end
       sql = kw[:sql]
       holes = sql.scan(/\{([A-Za-z_][A-Za-z0-9_]*)\}/).flatten
       of = kw[:of] || (!owner.empty? && holes.include?("t") ? "t" : nil) # in a model or a concern `{t}` is that table: `of: :t` is implied
@@ -2794,6 +3456,7 @@ module AxumDsl
       models = @models || {}
       srv["models"] = models.values
       tables = srv["tables"].map { |t| t["name"] }
+      check_inherits(models, srv)
       models.each_value do |m|
         next if m["table"].nil? || tables.include?(m["table"])
 
@@ -2802,7 +3465,10 @@ module AxumDsl
       end
       resolve_attached(models)
       check_expr_owners(srv, models)
-      registry = Db::Models.from_ir(srv["models"], srv["exprs"], Db::Schema.from_ir(srv["tables"]))
+      schema = Db::Schema.from_ir(srv["tables"])
+      check_enums(models, schema)
+      check_secure_passwords(models, schema)
+      registry = Db::Models.from_ir(srv["models"], srv["exprs"], schema)
       check_includes(models, registry)
       models.each_value do |m|
         m["associations"].each do |a|
@@ -2818,6 +3484,84 @@ module AxumDsl
       end
     end
 
+    # `model :"Rooms::Open", inherits_from: :Room` (docs/database.md, "Models"): the child takes the table of its parent, whose `type`
+    # column holds the child's name. The parent must be a model with a table that has that column; one level only.
+    def check_inherits(models, srv)
+      schema = Db::Schema.from_ir(srv["tables"])
+      models.each_value do |m|
+        parent_name = m["inherits_from"] or next
+        node = @model_nodes.fetch(m["name"])
+        parent = models[parent_name]
+        bad(node, "model \"#{m["name"]}\": `inherits_from: :#{parent_name}` names no model (declared: #{models.keys.join(", ")})", word: parent_name, from: models.keys) unless parent
+        bad(node, "model \"#{m["name"]}\": `inherits_from: :#{parent_name}` is itself a child; inheritance goes one level") if parent["inherits_from"]
+        bad(node, "model \"#{m["name"]}\": its parent \"#{parent_name}\" names no `table:`, so there is nothing to share") if parent["table"].nil?
+        if schema.table?(parent["table"]) && !schema.column(parent["table"], "type")
+          bad(node, "model \"#{m["name"]}\": parent table `#{parent["table"]}` has no `type` column to hold the type name; add `field :type, :string`")
+        end
+        m["table"] = parent["table"]
+      end
+    end
+
+    # `has_secure_password` keeps its digest in `<attribute>_digest`: a string column of the model's table.
+    def check_secure_passwords(models, schema)
+      models.each_value do |m|
+        sp = m["secure_password"] or next
+        node = @secure_nodes.fetch(m["name"])
+        who = "has_secure_password of model \"#{m['name']}\""
+        digest = "#{sp['attribute']}_digest"
+        bad(node, "#{who}: the model names no `table:`, so it has no column `#{digest}`") if m["table"].nil?
+        columns = schema.columns(m["table"]).map { |c| c[:name] }
+        col = schema.column(m["table"], digest)
+        hint = "; add it to the migration (`t.string :#{digest}`), or name the attribute the digest column is for: `has_secure_password :pin` reads `pin_digest`"
+        bad(node, "#{who}: table `#{m['table']}` has no column `#{digest}` (columns: #{columns.join(', ')})#{hint}", word: digest, from: columns) if col.nil?
+        bad(node, "#{who}: column `#{digest}` is :#{col[:type]}; the digest is a :string") unless col[:type] == "string"
+      end
+    end
+
+    # `has_secure_password lookup: :query` makes `authenticate_<model>_by(<the query's args>, <attribute>: plain)` callable in a route body (body.rb
+    # authenticate_call). The lookup is a relation query of the model that returns `Record?`, and that record carries the `<attribute>_digest`.
+    def check_secure_lookups(srv)
+      (srv["models"] || []).each do |m|
+        lookup = m.dig("secure_password", "lookup") or next
+        node = @secure_nodes.fetch(m["name"])
+        who = "has_secure_password lookup: of model \"#{m['name']}\""
+        own = (@relation_queries || {}).select { |_n, rq| rq[:model] == m["name"] && rq[:entry]["kind"] == "query" }.keys
+        rq = (@relation_queries || {})[lookup]
+        bad(node, "#{who}: `#{lookup}` is not a `query` of this model (its queries: #{own.empty? ? 'none' : own.join(', ')})", word: lookup, from: own) unless rq && own.include?(lookup)
+        entry = rq[:entry]
+        bad(node, "#{who}: query `#{lookup}` returns #{entry['rtype']}; the lookup answers one row or nil, so declare it `returns: Record?`") unless entry["rtype"].to_s.start_with?("opt<struct:")
+        rec = srv["records"].find { |r| r["name"] == entry["record"] }
+        digest = "#{m['secure_password']['attribute']}_digest"
+        field = rec["fields"].find { |f| f["name"] == digest }
+        bad(node, "#{who}: record `#{rec['name']}` has no field `#{digest}`; the lookup must return the digest to verify against", word: digest, from: rec["fields"].map { |f| f["name"] }) if field.nil?
+        bad(node, "#{who}: field `#{digest}` of record `#{rec['name']}` is #{field['type']}; the digest is a :string") unless field["type"].to_s == "string"
+        fname = "authenticate_#{snake_name(m['name'])}_by"
+        taken = ((@flags["secure_lookups"] ||= {})[fname])
+        bad(node, "#{who}: `#{fname}` is already the lookup of model \"#{taken['model']}\"") if taken
+        @flags["secure_lookups"][fname] = { "model" => m["name"], "attribute" => m["secure_password"]["attribute"], "lookup" => lookup, "digest" => digest }
+      end
+    end
+
+    # An `enum` names a column of the model's table, and the column is an integer (`:i64`): the values are its integers; with string values
+    # it is a `:string` column.
+    def check_enums(models, schema)
+      models.each_value do |m|
+        (m["enums"] || []).each do |e|
+          node = @enum_nodes.fetch([m["name"], e["name"]])
+          who = "enum :#{e['name']} of model \"#{m['name']}\""
+          bad(node, "#{who}: the model names no `table:`, so it has no column to hold the values") if m["table"].nil?
+          columns = schema.columns(m["table"]).map { |c| c[:name] }
+          col = schema.column(m["table"], e["name"])
+          bad(node, "#{who}: table `#{m['table']}` has no column `#{e['name']}` (columns: #{columns.join(', ')})", word: e["name"], from: columns) if col.nil?
+          if e["values"].values.first.is_a?(String)
+            bad(node, "#{who}: column `#{e['name']}` is :#{col[:type]}; an enum of string values is a :string column") unless col[:type] == "string"
+          else
+            bad(node, "#{who}: column `#{e['name']}` is :#{col[:type]}; an enum column is :i64 (its values are integers)") unless col[:type] == "i64"
+          end
+        end
+      end
+    end
+
     # The defs a controller's filters run first in a route with this action, in declaration order.
     def controller_filters_for(ctrl, action)
       @controller_filters.fetch(ctrl).filter_map do |f|
@@ -2825,7 +3569,7 @@ module AxumDsl
                elsif f["except"] then !f["except"].map(&:to_s).include?(action.to_s)
                else true
                end
-        [f["def"], f["node"], f["provides"]] if runs
+        [f["def"], f["node"], f["provides"], f["guard"]] if runs
       end
     end
 
@@ -2942,7 +3686,7 @@ module AxumDsl
     # `get "/users/:id", params: :UserId do ... end`. The params group says which fields the body reads; the verb
     # fixes the default location of a field that does not say `in:` (:body for post/put/patch, :query for
     # get/delete/head/options). The block is a response body (Body kind :route): it ends in a string or one of
-    # `json`, `text`, `html`, `halt`, `redirect`, and reads its inputs with `params[:name]`.
+    # `json`, `text`, `html`, `halt`, `redirect_to`, and reads its inputs with `params[:name]`.
     def route_decl(node, pos, kw, blk, srv, verb: nil)
       verb = verb || node.name.to_s
       path = pos[0]
@@ -2954,19 +3698,42 @@ module AxumDsl
         prm = srv["params"].find { |x| x["name"] == prm_name } or
           undeclared(node, "route `#{verb} #{path}` refers to undeclared params `#{prm_name}`", prm_name, srv["params"].map { |x| x["name"] })
       end
-      if (resource = kw[:resource])
-        if (model_name = kw[:resource_model]) && (@models || {}).values.none? { |m| m["name"] == model_name }
-          known = (@models || {}).values.map { |m| m["name"] }
-          bad(node, "`resources :#{resource}` names model `#{model_name}`, which is not declared#{known.empty? ? "" : " (declared: #{known.join(", ")})"}", word: model_name, from: known)
+      resource = kw[:resource]
+      nest = kw[:nest].to_a
+      if resource || !nest.empty?
+        derived_paths = {}
+        nest.each do |parent| # `resources :rooms do resources :messages end`: the parent's id is `:room_id` in the child's paths
+          known = parent[:model] && (@models || {}).values.none? { |m| m["name"] == parent[:model] } ? (@models || {}).values.map { |m| m["name"] } : nil
+          bad(node, "`resources :#{parent[:resource]}` names model `#{parent[:model]}`, which is not declared#{known.empty? ? "" : " (declared: #{known.join(", ")})"}", word: parent[:model], from: known) if known
+          source = resource_id_source(parent[:resource], srv, parent[:model])
+          if source
+            derived_paths[parent[:capture]] = source
+          elsif prm.nil? || prm["fields"].none? { |f| f["name"] == parent[:capture] && f["in"] == "path" }
+            bad(node, "`#{verb} #{path}` is nested under `resources :#{parent[:resource]}` and captures `:#{parent[:capture]}`; no model with `table: :#{parent[:resource]}` declares that table's `id` column, so add `params: :Group` naming a group with `field :#{parent[:capture]}, :i64, in: :path`")
+          end
         end
-        derived = resource_id_source(resource, srv, kw[:resource_model])
-        if derived
-          prm, prm_name = apply_derived_path(node, { "id" => derived }, prm, prm_name, srv)
-          graph_path_param("#{verb.upcase} #{path}", { "name" => "id", "type" => derived["type"], "derived" => derived.except("type") }, node)
-        elsif prm.nil?
-          bad(node, "`resources :#{resource}` generates `#{verb} #{path}`, whose path captures `:id`; no model with `table: :#{resource}` declares that table's `id` column, so add `params: :Group` naming a group with `field :id, :i64, in: :path`")
+        if resource
+          if (model_name = kw[:resource_model]) && (@models || {}).values.none? { |m| m["name"] == model_name }
+            known = (@models || {}).values.map { |m| m["name"] }
+            bad(node, "`resources :#{resource}` names model `#{model_name}`, which is not declared#{known.empty? ? "" : " (declared: #{known.join(", ")})"}", word: model_name, from: known)
+          end
+          derived = resource_id_source(resource, srv, kw[:resource_model])
+          if derived
+            derived_paths["id"] = derived
+          elsif prm.nil?
+            bad(node, "`resources :#{resource}` generates `#{verb} #{path}`, whose path captures `:id`; no model with `table: :#{resource}` declares that table's `id` column, so add `params: :Group` naming a group with `field :id, :i64, in: :path`")
+          end
+        end
+        unless derived_paths.empty?
+          prm, prm_name = apply_derived_path(node, derived_paths, prm, prm_name, srv)
+          derived_paths.each do |cap, d|
+            graph_path_param("#{verb.upcase} #{path}", { "name" => cap, "type" => d["type"], "derived" => d.except("type") }, node)
+          end
         end
       end
+      expect_ctrl = @route_controller&.[](node.object_id) || kw[:controller]
+      expect_node = blk || (expect_ctrl && kw[:action] ? (@controller_defs || {}).dig(expect_ctrl, kw[:action].to_s) : nil)
+      prm, prm_name, expects = apply_expect(node, expect_node&.body, prm, prm_name, srv, verb, path, expect_ctrl, kw[:action])
       default_in = %w[post put patch].include?(verb) ? "body" : "query"
       field_in = (prm ? prm["fields"] : []).to_h { |f| [f["name"], f["in"] || default_in] }
       if field_in.value?("form") && field_in.value?("body")
@@ -2999,6 +3766,7 @@ module AxumDsl
         ctrl = named
       end
       bad(node, "`action:` names a route in a controller; this route is in none") if kw[:action] && ctrl.nil?
+      skips |= controller_skips_for(ctrl, kw[:action]) if ctrl
 
       def_node = nil
       if blk.nil?
@@ -3011,13 +3779,14 @@ module AxumDsl
         end
       end
       check_route_cache(node, verb, path, def_node ? def_node.body : blk, srv) if cache
-      body = Body.new(@path, prm || { "fields" => [] }, @regexes, srv["externs"], @flags, "route `#{verb} #{path}`",
+      body = WebBody.new(BODY_SURFACE, @path, prm || { "fields" => [] }, @regexes, srv["externs"], @flags, "route `#{verb} #{path}`",
                       @binding_modules, @helper_table, srv["params"] + srv["records"], kind: :route, skip: skips)
       body.defs = defs_for(ctrl)
       body.controller = ctrl
       body.preludes = ctrl ? controller_filters_for(ctrl, kw[:action]) : []
       body.controller_provides = ctrl ? @controller_filters.fetch(ctrl).select { |f| f["provides"] }.to_h { |f| [f["provides"].to_s, f["def"]] } : {}
       body.action = kw[:action]
+      body.expects = expects
       provided = {}
       body.preludes.each do |fname, fnode, provides|
         next unless provides
@@ -3025,6 +3794,7 @@ module AxumDsl
         provided[provides] = true
       end
       body = def_node ? body.lower_action_def(def_node) : body.lower(blk)
+      attach_rescue_from(body, ctrl, srv)
       if body["content_type"]
         bad(node, "`content_type(...)` is only meaningful in a `before` filter; it sets the default for the routes that follow")
       end
@@ -3060,58 +3830,113 @@ module AxumDsl
 
     RESOURCE_ACTIONS = %w[index new create show edit update destroy].freeze
     RESOURCE_MEMBER = %w[show edit update destroy].freeze
+    SINGULAR_ACTIONS = %w[new create show edit update destroy].freeze
 
     # `resources :rooms, only: %i[show edit], params: :RoomPath, controller: "Rooms"`: Rails' resource table,
     # lowered to the routes an explicit `get`/`patch` would declare. The controller's action defs (RB2) and
     # their `before` filters apply as they do to any `action:` route. A member route captures `:id`, so it
-    # needs `params:` naming a group with an `id` field `in: :path`. Nested resources are not implemented yet,
-    # and `create`/`update` take no form group of their own: write those routes explicitly until the strong
-    # params envelope lands (Track RB4). The resource also declares Rails' path helpers (rooms_path, room_path,
-    # new_room_path, edit_room_path and their _url forms) for the bodies to call.
-    def resources_decl(node, pos, kw, blk, srv, route_nodes)
+    # needs `params:` naming a group with an `id` field `in: :path`. A block holds `collection`/`member` extra routes and nested
+    # `resources`/`resource` (nest_resource); `skip:` and `actions:` (the def an action reaches when it is not named for it) may be
+    # given by action as `params:` is. The resource also declares Rails' path helpers
+    # (rooms_path, room_path, new_room_path, edit_room_path and their _url forms) for the bodies to call.
+    # `resource :account` (singular: `singular: true`) is the same table without `index` and `:id`: show/new/create/edit/update/
+    # destroy at "/account", its controller the plural of the name (AccountsController).
+    def resources_decl(node, pos, kw, blk, srv, route_nodes, singular: false)
       name = pos[0]
-      bad(node, "nested `resources` is not implemented yet; write the nested routes explicitly") if blk
+      call = singular ? "resource" : "resources"
+      all = singular ? SINGULAR_ACTIONS : RESOURCE_ACTIONS
       only = kw[:only]
       except = kw[:except]
-      bad(node, "`resources :#{name}` takes `only:` or `except:`, not both") if only && except
+      bad(node, "`#{call} :#{name}` takes `only:` or `except:`, not both") if only && except
       named = only || except
-      unknown = named.to_a - RESOURCE_ACTIONS
+      unknown = named.to_a - all
       unless unknown.empty?
-        bad(node, "`resources :#{name}` `#{only ? 'only' : 'except'}:` names #{unknown.map { |a| "`:#{a}`" }.join(', ')}, which #{unknown.size == 1 ? 'is' : 'are'} not one of the seven: #{RESOURCE_ACTIONS.join(', ')}",
-            word: unknown.first, from: RESOURCE_ACTIONS)
+        bad(node, "`#{call} :#{name}` `#{only ? 'only' : 'except'}:` names #{unknown.map { |a| "`:#{a}`" }.join(', ')}, which #{unknown.size == 1 ? 'is' : 'are'} not one of the #{singular ? 'six' : 'seven'}: #{all.join(', ')}",
+            word: unknown.first, from: all)
       end
-      chosen = (only || (except ? RESOURCE_ACTIONS - except : RESOURCE_ACTIONS)).uniq
-      bad(node, "`resources :#{name}` has `except:` naming every action, so it routes nothing") if chosen.empty?
-      controller = kw[:controller] || camelize(name)
+      chosen = (only || (except ? all - except : all)).uniq
+      bad(node, "`#{call} :#{name}` has `except:` naming every action, so it routes nothing") if chosen.empty? && (blk.nil? || only.nil?)
+      controller = scoped_controller(kw[:controller] || camelize(singular ? pluralize(name) : name))
       known = (@controller_nodes || {}).keys
       unless known.include?(controller)
-        bad(node, "`resources :#{name}` names no controller `#{controller}`#{known.empty? ? '' : " (declared: #{known.join(', ')})"}; write `controller:` when the resource's name differs from its controller",
+        bad(node, "`#{call} :#{name}` names no controller `#{controller}`#{known.empty? ? '' : " (declared: #{known.join(', ')})"}; write `controller:` when the resource's name differs from its controller",
             word: controller, from: known)
       end
       params = kw[:params]
       descriptions = kw[:description]
-      { "params" => params, "description" => descriptions }.each do |what, given|
+      { "params" => params, "description" => descriptions, "cache" => kw[:cache], "skip" => kw[:skip], "actions" => kw[:actions] }.each do |what, given|
         stray = given.is_a?(Hash) ? given.keys - chosen : []
-        bad(node, "`resources :#{name}` `#{what}:` names #{stray.map { |a| "`#{a}`" }.join(", ")}, which the resource does not route (it routes #{chosen.join(", ")})") unless stray.empty?
+        bad(node, "`#{call} :#{name}` `#{what}:` names #{stray.map { |a| "`#{a}`" }.join(", ")}, which the resource does not route (it routes #{chosen.join(", ")})") unless stray.empty?
       end
       base = prefixed("/#{name}")
       chosen.each do |action|
-        verb, path, also = resource_route(base, action)
-        route_kw = { controller: controller, action: action.to_sym }
-        # one group for every member action, or the hash's group for the action it names (create and update take their form group so)
-        group = params.is_a?(Hash) ? params[action] : (params if RESOURCE_MEMBER.include?(action))
+        verb, path, also = resource_route(base, action, singular)
+        route_kw = { controller: controller, action: (kw[:actions]&.[](action) || action).to_sym } # `actions:` names the def of an action whose def is not named for it
+        # one group for every member action (every action of a singular resource), or the hash's group for the action it names (create and update take their form group so)
+        group = params.is_a?(Hash) ? params[action] : (params if singular || RESOURCE_MEMBER.include?(action))
         route_kw[:params] = group if group
-        if RESOURCE_MEMBER.include?(action) # route_decl derives its :id once every model and table is read
+        if !singular && RESOURCE_MEMBER.include?(action) # route_decl derives its :id once every model and table is read
           route_kw[:resource] = name
           route_kw[:resource_model] = kw[:model] if kw[:model]
         end
-        route_kw[:cache] = kw[:cache] if kw[:cache]
+        route_kw[:nest] = @route_nest if @route_nest # a nested resource's parents, whose ids route_decl derives the same way
+        cache = kw[:cache].is_a?(Hash) ? kw[:cache][action] : kw[:cache]
+        route_kw[:cache] = cache if cache
+        skip = kw[:skip].is_a?(Hash) ? kw[:skip][action] : kw[:skip]
+        route_kw[:skip] = skip if skip
         text = descriptions.is_a?(Hash) ? descriptions[action] : descriptions
         route_kw[:description] = text if text
         route_kw[:also] = also if also
         route_nodes << [node, [path], route_kw, nil, verb]
       end
-      register_resource_paths(node, name, base, chosen)
+      nested = []
+      extras = blk ? resource_extra_routes(name, base, controller, kw, blk, route_nodes, nested) : []
+      register_resource_paths(node, name, base, chosen, singular: singular, extras: extras)
+      nested.each { |child| nest_resource(name, base, kw, child, srv, route_nodes) }
+    end
+
+    # `resources :rooms do resources :messages end`: the child is declared under "/rooms/:room_id", its helpers named `room_messages_path`,
+    # and its routes derive `:room_id` from the parent model's primary key as the parent's own `:id` is derived. A plural child's members
+    # capture `:id`; the controller is the child's (`resources :messages` is Messages), so `controller:`/`actions:` are written when it is not.
+    def nest_resource(name, base, kw, child, srv, route_nodes)
+      on_node, pos, ckw, cblk = child
+      one = name.sub(/s\z/, "")
+      outer = [@route_prefix, @route_as, @route_nest]
+      @route_prefix = "#{base.sub(%r{\A/}, "")}/:#{one}_id"
+      @route_as = [@route_as, one].compact.join("_")
+      @route_nest = @route_nest.to_a + [{ resource: name, model: kw[:model], capture: "#{one}_id" }]
+      begin
+        resources_decl(on_node, pos, ckw, cblk, srv, route_nodes, singular: on_node.name == :resource)
+      ensure
+        @route_prefix, @route_as, @route_nest = outer
+      end
+    end
+
+    # `collection do delete :clear end` / `member do get :preview end` inside `resources :searches`: Rails' extra routes, at
+    # "/searches/clear" and "/searches/:id/preview". The name is the path segment and the controller def (`action:` picks another
+    # def); a member route's :id is derived as a resource's is. Returns [[segment, :collection or :member], ...] for the helpers.
+    def resource_extra_routes(name, base, controller, kw, blk, route_nodes, nested)
+      extras = []
+      each_child(blk, :resources) do |on_node, on_pos, on_kw, on_blk|
+        next nested << [on_node, on_pos, on_kw, on_blk] if %i[resources resource].include?(on_node.name)
+
+        on = on_node.name
+        each_child(on_blk, on) do |rn, rp, rk, _rb|
+          seg = rp[0]
+          route_kw = { controller: controller, action: (rk[:action] || seg).to_sym }
+          route_kw.merge!(rk.slice(:params, :description, :cache))
+          skip = rk[:skip] || (kw[:skip] unless kw[:skip].is_a?(Hash))
+          route_kw[:skip] = skip if skip
+          route_kw[:nest] = @route_nest if @route_nest
+          if on == :member
+            route_kw[:resource] = name
+            route_kw[:resource_model] = kw[:model] if kw[:model]
+          end
+          route_nodes << [rn, [on == :collection ? "#{base}/#{seg}" : "#{base}/:id/#{seg}"], route_kw, nil, rn.name.to_s]
+          extras << [seg, on] unless extras.include?([seg, on])
+        end
+      end
+      extras
     end
 
     # What `resources :rooms` knows about its `:id` (Track RR6): the model declared with `table: :rooms`, that table, and
@@ -3149,7 +3974,12 @@ module AxumDsl
       if prm
         prm["fields"].unshift(*added)
       else
-        name = "#{camelize(missing.first[1]['resource'])}MemberPath"
+        # `id` alone is the resource's member group; a nested route's captures (`room_id`, then `id`) are a group of their own
+        name = if missing.keys == ["id"]
+                 "#{camelize(missing.first[1]['resource'])}MemberPath"
+               else
+                 "#{missing.map { |cap, d| camelize(cap == "id" ? d["resource"] : cap) }.join}Path"
+               end
         prm = srv["params"].find { |x| x["name"] == name && x["synthesized"] }
         unless prm
           bad(node, "`resources :#{missing.first[1]['resource']}` needs the params name `#{name}`, which is declared") if srv["params"].any? { |x| x["name"] == name }
@@ -3167,62 +3997,251 @@ module AxumDsl
       [prm, prm_name]
     end
 
+    EXPECT_TYPES = %w[string i32 i64 f64 bool upload].freeze
+
+    # `user_params = params.expect(user: [:name, :email_address, :avatar, { restrict: :string }])` in a route body or its
+    # action def (docs/controllers.md, "Strong params"): Rails' envelope. The compiler adds one form field per key to the
+    # route's group (the declared group named by `params:`, or a group of its own), wire name `user[name]`, every key nil-able.
+    # A key's type is the column of the table of the model named like the envelope (`user` -> User), an upload when the model
+    # declares `has_one_attached` of that name, a string when the table has `<key>_digest` (has_secure_password), or the
+    # type written in the hash form. Returns the group, its name and the expect sites for the body (call object id => keys).
+    def apply_expect(node, body, prm, prm_name, srv, verb, path, ctrl, action)
+      calls = body ? expect_calls(body, ctrl) : []
+      return [prm, prm_name, nil] if calls.empty?
+
+      assigned = {}
+      mark = lambda do |n|
+        next unless n.is_a?(Prism::Node)
+
+        assigned[n.value.object_id] = true if n.is_a?(Prism::LocalVariableWriteNode)
+        n.compact_child_nodes.each { |c| mark.call(c) }
+      end
+      mark.call(body)
+      fields = prm ? prm["fields"] : []
+      added = []
+      sites = []
+      calls.each do |call|
+        site = Body.expect_call?(call) ? nil : call # a call of `def user_params`, which holds the expect
+        bad(call, "write `params.expect(...)` as a statement that names its result: `user_params = params.expect(user: [:name])`, then read `user_params[:name]`") unless site || assigned[call.object_id]
+        envelope, keys = expect_parts(site ? Body.envelope_def_call(@controller_defs[ctrl][site.name.to_s]) : call)
+        model = (@models || {})[camelize(envelope)]
+        table = model && srv["tables"].find { |t| t["name"].to_s == model["table"].to_s }
+        columns = table ? table["columns"] : []
+        attached = (model && model["attached"]) || []
+        known = columns.map { |c| c["name"] } + attached.map { |a| a["name"] }
+        names = []
+        keys.each do |key, typed, kn|
+          other = (fields + added).find { |f| f["name"] == key }
+          if other && other["expected"] && other["expected"]["envelope"] == envelope
+            names << key
+            next
+          end
+          bad(kn, "`#{key}` of `params.expect(#{envelope}: ...)` is already a field of this route's params#{prm_name ? " `#{prm_name}`" : ""}; its key would read as `params[:#{key}]` twice") if other
+          field = { "name" => key, "in" => "form", "wire_name" => "#{envelope}[#{key}]", "optional" => true }
+          column = columns.find { |c| c["name"] == key }
+          attach = attached.find { |a| a["name"] == key }
+          digest = columns.find { |c| c["name"] == "#{key}_digest" }
+          at_col = ->(c) { "#{table["file"] || @path}:#{table["line"]}" if c && table }
+          if typed
+            field["type"] = typed
+            field["expected"] = { "envelope" => envelope, "rule" => "expect #{envelope}: typed in the call" }
+          elsif attach
+            field["type"] = "upload"
+            field["expected"] = { "envelope" => envelope, "rule" => "expect #{envelope}", "source" => "attached:#{model["name"]}.#{key}", "at" => attach["at"] }
+          elsif column
+            bad(kn, "column `#{key}` of table `#{table["name"]}` is :#{column["type"]}, which a form cannot send as one value; write it as `{ #{key}: :string }`") unless SCALAR_FIELD_TYPES.include?(column["type"])
+            field["type"] = column["type"]
+            field["expected"] = { "envelope" => envelope, "rule" => "expect #{envelope}", "source" => "column:#{table["name"]}.#{key}", "at" => at_col.call(column) }
+          elsif digest
+            field["type"] = "string"
+            field["expected"] = { "envelope" => envelope, "rule" => "expect #{envelope}", "source" => "column:#{table["name"]}.#{key}_digest", "at" => at_col.call(digest) }
+          elsif model.nil?
+            bad(kn, "`params.expect(#{envelope}: ...)` names no model: no `model :#{camelize(envelope)}` is declared, so `#{key}` has no column to take its type from; write it as `{ #{key}: :string }`")
+          else
+            bad(kn, "`#{key}` is not a column, a `has_one_attached` or a `#{key}_digest` of model #{model["name"]} (table `#{model["table"]}`); name one of them, or write it as `{ #{key}: :string }` (columns: #{known.join(", ")})", word: key, from: known)
+          end
+          names << key
+          added << field
+        end
+        sites << [call, names]
+      end
+      unless prm && !prm["synthesized"] # a group the compiler made (a resource's `...MemberPath`) is shared: the keys go in a copy
+        base = "#{ctrl.to_s.gsub(/[^A-Za-z0-9]/, "")}#{camelize((action || verb).to_s)}Params"
+        counter = 1
+        counter += 1 while srv["params"].any? { |x| x["name"] == (counter == 1 ? base : "#{base}#{counter}") }
+        name = counter == 1 ? base : "#{base}#{counter}"
+        shared = prm
+        prm = { "name" => name, "fields" => shared ? shared["fields"].map(&:dup) : [], "synthesized" => true, **located(node) }
+        srv["params"].delete(shared) if shared && srv["routes"].none? { |r| r["params"] == shared["name"] }
+        srv["params"] << prm
+        prm_name = name
+      end
+      prm["fields"].concat(added)
+      route = "#{verb.upcase} #{path}"
+      added.each { |f| graph_expect_param(route, f, node) }
+      form = prm["fields"].select { |f| f["in"] == "form" && f["optional"] && (SCALAR_FIELD_TYPES + ["upload"]).include?(f["type"]) }.map { |f| f["name"] }
+      [prm, prm_name, sites.to_h { |call, names| [call.object_id, { "keys" => names, "presence" => form }] }]
+    end
+
+    # The `params.expect(...)` calls in a body, and the calls of a controller def that holds one (`user_params`).
+    def expect_calls(body, ctrl = nil)
+      envelope_defs = ((@controller_defs || {})[ctrl] || {}).select { |_, d| Body.envelope_def_call(d) }.keys
+      found = []
+      walk = lambda do |n|
+        next unless n.is_a?(Prism::Node)
+
+        found << n if Body.expect_call?(n)
+        found << n if n.is_a?(Prism::CallNode) && n.receiver.nil? && n.arguments.nil? && n.block.nil? && envelope_defs.include?(n.name.to_s)
+        n.compact_child_nodes.each { |c| walk.call(c) }
+      end
+      walk.call(body)
+      found
+    end
+
+    # The envelope and the keys of `params.expect(user: [:name, { restrict: :string }])` as [name, type or nil, node] triples.
+    # `params.require(:user).permit(:name, { restrict: :string })` gives the same triples: the require names the envelope, the
+    # permit's arguments are the keys.
+    def expect_parts(call)
+      return permit_parts(call) if call.name == :permit
+
+      args = call.arguments ? call.arguments.arguments : []
+      hash = args[0]
+      unless args.size == 1 && hash.is_a?(Prism::KeywordHashNode) && hash.elements.size == 1 && hash.elements[0].is_a?(Prism::AssocNode) && hash.elements[0].key.is_a?(Prism::SymbolNode)
+        bad(call, "`params.expect` takes one envelope and its keys, `params.expect(user: [:name, :email_address])`")
+      end
+      pair = hash.elements[0]
+      envelope = pair.key.unescaped
+      bad(pair.value, "the keys of `#{envelope}` are an array of symbols, `params.expect(#{envelope}: [:name])`; a nested envelope (a second level) is not supported") unless pair.value.is_a?(Prism::ArrayNode)
+      [envelope, expect_keys(envelope, pair.value.elements, pair.value)]
+    end
+
+    def permit_parts(call)
+      envelope = call.receiver.arguments.arguments[0].unescaped
+      args = call.arguments ? call.arguments.arguments : []
+      bad(call, "`params.require(:#{envelope}).permit` lists no key") if args.empty?
+      [envelope, expect_keys(envelope, args, call)]
+    end
+
+    # The [key, type or nil, node] triples of an envelope's key list (the elements of `[:name, { restrict: :string }]`).
+    def expect_keys(envelope, elements, at)
+      keys = []
+      add = lambda do |key, typed, kn|
+        bad(kn, "`#{key}` is listed twice in `params.expect(#{envelope}: ...)`") if keys.any? { |k, _, _| k == key }
+        keys << [key, typed, kn]
+      end
+      elements.each do |el|
+        case el
+        when Prism::SymbolNode then add.call(el.unescaped, nil, el)
+        when Prism::HashNode, Prism::KeywordHashNode
+          el.elements.each do |as|
+            unless as.is_a?(Prism::AssocNode) && as.key.is_a?(Prism::SymbolNode)
+              bad(as, "a key with a type is written `{ restrict: :string }`")
+            end
+            unless as.value.is_a?(Prism::SymbolNode)
+              bad(as.value, "`#{as.key.unescaped}:` takes a type symbol (#{EXPECT_TYPES.map { |t| ":#{t}" }.join(", ")}); a nested level (a second nesting level) is not supported")
+            end
+            type = as.value.unescaped
+            bad(as.value, "`#{as.key.unescaped}: :#{type}` is not a form type (#{EXPECT_TYPES.map { |t| ":#{t}" }.join(", ")})", word: type, from: EXPECT_TYPES) unless EXPECT_TYPES.include?(type)
+            add.call(as.key.unescaped, type, as)
+          end
+        else bad(el, "the keys of `params.expect(#{envelope}: ...)` are symbols (`:name`) or `{ key: :type }`; a nested level (a second nesting level) is not supported")
+        end
+      end
+      bad(at, "`params.expect(#{envelope}: [])` lists no key") if keys.empty?
+      keys
+    end
+
     # The verb, path and second update verb (`also:`) of one Rails resource action.
 
-    def resource_route(base, action)
+    def resource_route(base, action, singular = false)
+      one = singular ? base : "#{base}/:id" # a singular resource has no :id
       case action
       when "index" then ["get", base, nil]
       when "new" then ["get", "#{base}/new", nil]
       when "create" then ["post", base, nil]
-      when "show" then ["get", "#{base}/:id", nil]
-      when "edit" then ["get", "#{base}/:id/edit", nil]
-      when "update" then ["patch", "#{base}/:id", ["put"]]
-      when "destroy" then ["delete", "#{base}/:id", nil]
+      when "show" then ["get", one, nil]
+      when "edit" then ["get", "#{one}/edit", nil]
+      when "update" then ["patch", one, ["put"]]
+      when "destroy" then ["delete", one, nil]
+      end
+    end
+
+    # Rails' plural of a singular resource's name, for its controller: `account` -> accounts, `unfurl_link` -> unfurl_links.
+    def pluralize(name)
+      case name
+      when /s\z/ then name
+      when /(x|z|ch|sh)\z/ then "#{name}es"
+      when /[^aeiou]y\z/ then "#{name[0..-2]}ies"
+      else "#{name}s"
       end
     end
 
     # The path helpers a resource declares, for a body to call: `room_path(id)` compiles to the same
     # `format!` a hand-written interpolation would, and `room_url(id)` puts request_base_url in front.
-    def register_resource_paths(node, name, base, chosen)
+    #
+    # Named as Rails names them: an enclosing `scope ... as:` prefixes the names (`account_bots_path`, so `account_user_path`
+    # and `user_path` are two helpers), a singular resource is its own name (`account_path`, no :id), and a `collection` or
+    # `member` route puts its name in front (`clear_searches_path`, `preview_room_path(id)`). `extras` is [[segment, :collection or :member]].
+    def register_resource_paths(node, name, base, chosen, singular: false, extras: [])
       helpers = (@flags["path_helpers"] ||= {})
-      singular = name.sub(/s\z/, "")
+      prefix = @route_as ? "#{@route_as}_" : ""
+      many = "#{prefix}#{name}"
+      one = "#{prefix}#{singular ? name : name.sub(/s\z/, '')}"
       add = lambda do |hname, path, url|
         bad(node, "resource `#{name}` needs the path helper `#{hname}`, which another resource already declares") if helpers.key?(hname)
         helpers[hname] = { "path" => path, "captures" => path.scan(/:([A-Za-z_][A-Za-z0-9_]*)/).flatten, "url" => url }
       end
-      if (chosen & %w[index create]).any?
-        add.call("#{name}_path", base, false)
-        add.call("#{name}_url", base, true)
+      paths = []
+      if singular
+        paths << [one, base] if (chosen & %w[show create update destroy]).any?
+        paths << ["new_#{one}", "#{base}/new"] if chosen.include?("new")
+        paths << ["edit_#{one}", "#{base}/edit"] if chosen.include?("edit")
+      else
+        paths << [many, base] if (chosen & %w[index create]).any?
+        paths << ["new_#{one}", "#{base}/new"] if chosen.include?("new")
+        paths << [one, "#{base}/:id"] if (chosen & RESOURCE_MEMBER).any?
+        paths << ["edit_#{one}", "#{base}/:id/edit"] if chosen.include?("edit")
       end
-      if chosen.include?("new")
-        add.call("new_#{singular}_path", "#{base}/new", false)
-        add.call("new_#{singular}_url", "#{base}/new", true)
+      extras.each do |seg, on|
+        paths << ["#{seg}_#{on == :collection ? many : one}", on == :collection ? "#{base}/#{seg}" : "#{base}/:id/#{seg}"]
       end
-      if (chosen & RESOURCE_MEMBER).any?
-        add.call("#{singular}_path", "#{base}/:id", false)
-        add.call("#{singular}_url", "#{base}/:id", true)
+      paths.each do |hname, path|
+        add.call("#{hname}_path", path, false)
+        add.call("#{hname}_url", path, true)
       end
-      return unless chosen.include?("edit")
-
-      add.call("edit_#{singular}_path", "#{base}/:id/edit", false)
-      add.call("edit_#{singular}_url", "#{base}/:id/edit", true)
     end
 
-    # `scope path: "rooms/opens" do ... end`: a path prefix for the routes in the block, as Rails' `scope`.
+    # `scope path: "rooms/opens" do ... end`: a path prefix for the routes in the block, as Rails' `scope`. `module: "accounts"` puts
+    # the controllers of the block in that module (`resources :bots` is then Accounts::Bots). Either may be given alone.
     def scope_decl(node, kw, blk, declare)
       path = kw[:path]
-      bad(node, "`scope path:` is a path such as \"rooms/opens\"") if path.nil? || path.empty?
-      if path.include?("?") || path.match?(/[()]/)
+      mod = kw[:module]
+      bad(node, "`scope` needs `path:` (a path such as \"rooms/opens\") or `module:` (a module such as \"accounts\")") if path.nil? && mod.nil?
+      bad(node, "`scope path:` is a path such as \"rooms/opens\"") if path&.empty?
+      if path && (path.include?("?") || path.match?(/[()]/))
         bad(node, "`scope path:` #{path.inspect} uses an optional segment or a group, which axum's router cannot express; a scope path is literal text and `:name` captures")
       end
+      bad(node, "`module:` #{mod.inspect} is a lowercase path such as \"accounts\" or \"rooms/opens\" (the controller is then Accounts::Bots)") if mod && !mod.match?(%r{\A[a-z][a-z0-9_]*(/[a-z][a-z0-9_]*)*\z})
       outer = @route_prefix
-      @route_prefix = join_prefix(outer, path)
+      outer_as = @route_as
+      outer_module = @route_module
+      @route_prefix = join_prefix(outer, path) if path
+      @route_as = [outer_as, kw[:as]].compact.join("_") if kw[:as] # Rails' `as:` prefixes the path helpers' names
+      @route_module = [outer_module, mod.split("/").map { |part| camelize(part) }.join("::")].compact.join("::") if mod
       begin
         each_child(blk, :top) { |n, p, k, b| declare.call(n, p, k, b) }
       ensure
         @route_prefix = outer
+        @route_as = outer_as
+        @route_module = outer_module
       end
     end
+
+    # A controller name under the innermost `module:` scope (Rails prefixes it the same way): "Bots" in `module: "accounts"` is
+    # Accounts::Bots. Only a route or resource outside a controller has one.
+    def scoped_controller(name) = @route_module ? "#{@route_module}::#{name}" : name
+
+    def scoped_kw(kw) = @route_module && kw && kw[:controller] ? kw.merge(controller: scoped_controller(kw[:controller])) : kw
 
     # A route path under the innermost scope. Only explicit routes and a resource's base path use it: a route
     # inside a controller is not scoped.
@@ -3452,7 +4471,10 @@ module AxumDsl
       end
     end
 
-    # `before`, `not_found` and `error` are request filters; each is a response body (Body kinds :before,
+    # The Body kind of a filter call: `before_action` (and its old spelling) are :before, which body.rb tests.
+    def filter_kind(node) = AxumDsl.canonical(node.name) == :before_action ? :before : node.name
+
+    # `before_action`, `not_found` and `error` are request filters; each is a response body (Body kinds :before,
     # :not_found, :error), so the response helpers are in scope. `before` may be repeated and runs before the
     # routes that follow it; `not_found` and `error` describe what one request answers with.
     def filter_decl(node, pos, kw, blk, srv)
@@ -3461,17 +4483,19 @@ module AxumDsl
       end
       # `located` gives the filter body the line and file of its declaration, so Emit's source map can
       # point a generated-rustc error back at the filter, like every other declaration.
-      if node.name == :before
-        bad(node, "a `before` filter outside a controller needs a do ... end block; `before :name, only:` naming a def is for a controller") unless blk
-        bad(node, "`only:` and `except:` are for a controller's `before :name`; a top-level filter runs for every route (`skip:` opts one out)") if kw[:only] || kw[:except]
-        bad(node, "`provides:` is for a controller's `before :name` filter; a top-level filter is a layer and sets nothing a route reads") if kw[:provides]
+      if filter_kind(node) == :before
+        bad(node, "a `before_action` filter outside a controller needs a do ... end block; `before_action :name, only:` naming a def is for a controller") unless blk
+        bad(node, "`only:` and `except:` are for a controller's `before_action :name`; a top-level filter runs for every route (`skip:` opts one out)") if kw[:only] || kw[:except]
+        bad(node, "`provides:` is for a controller's `before_action :name` filter; a top-level filter is a layer and sets nothing a route reads") if kw[:provides]
         name = pos[0]
         if name
           earlier = srv["before"].find { |f| f["name"] == name }
-          bad(node, "duplicate `before :#{name}` filter#{first_at(node, (@before_nodes ||= {})[name])}") if earlier
+          bad(node, "duplicate `before_action :#{name}` filter#{first_at(node, (@before_nodes ||= {})[name])}") if earlier
           (@before_nodes ||= {})[name] = node
         end
-        srv["before"] << filter_body(node, blk, srv).merge(located(node)).merge(name ? { "name" => name } : {})
+        origin = @base_origins&.[](node) ? { "origin" => @base_origins[node] } : {}
+        bad(node, "`if:` and `unless:` both say when the filter runs; give one") if kw[:if] && kw[:unless]
+        srv["before"] << filter_body(node, blk, srv, filter_guard(kw)).merge(located(node)).merge(origin).merge(name ? { "name" => name } : {})
       else
         key = node.name.to_s
         bad(node, "duplicate `#{node.name}` filter#{first_at(node, @filter_nodes&.[](key))}") if srv[key]
@@ -3481,12 +4505,28 @@ module AxumDsl
       end
     end
 
+    # `if:`/`unless:` of a before_action as [kind, def name or lambda], or nil: when the filter runs (Body#filter_condition).
+    def filter_guard(kw)
+      return [:if, kw[:if]] if kw[:if]
+
+      [:unless, kw[:unless]] if kw[:unless]
+    end
+
+    # What R2rCore::Verbs.lower needs from this reader: WebBody on BODY_SURFACE.
+    def lower_ctx(srv, path = @path)
+      { build: lambda { |f|
+        WebBody.new(BODY_SURFACE, path, f.fetch(:input), @regexes, srv["externs"], @flags, f[:label], @binding_modules,
+                    f.fetch(:helpers, {}), f.fetch(:structs, []), f.fetch(:outputs, []), **f.fetch(:opts, {}))
+      } }
+    end
+
     # A filter body. `content_type(...)` is only meaningful in `before`, where it is the default for the routes
     # that follow; in `not_found` and `error` the response says its own type.
-    def filter_body(node, blk, srv)
-      body = Body.new(@path, { "fields" => [] }, @regexes, srv["externs"], @flags, "#{node.name} filter",
-                      @binding_modules, @helper_table, srv["params"] + srv["records"], kind: node.name).lower(blk)
-      if node.name != :before && body["content_type"]
+    def filter_body(node, blk, srv, guard = nil)
+      body = R2rCore::Verbs.lower(lower_ctx(srv), { slot: :route, mode: :body, blk: blk, label: "#{node.name} filter", input: { "fields" => [] },
+                                                    helpers: @helper_table, structs: srv["params"] + srv["records"],
+                                                    opts: { kind: filter_kind(node), guard: guard } })
+      if filter_kind(node) != :before && body["content_type"]
         bad(node, "`content_type(...)` is only meaningful in a `before` filter, not in `#{node.name}`; it sets the default for the routes that follow")
       end
       body
@@ -3596,6 +4636,13 @@ module AxumDsl
         bad(node, "duplicate `set :log`#{first_at(node, @log_node)}") if srv["log"]
         srv["log"] = value.to_s
         @log_node = node
+      when :profile
+        # A span per phase of every request (Emit#profile?, docs/cli.md "Profiling"). Written out, like the other switches.
+        bad(node, "`set :profile` is true or false, written out") unless value == true || value == false
+        bad(node, "duplicate `set :profile`#{first_at(node, @profile_node)}") if @profile_node
+        @profile_node = node
+        srv["profile"] = true if value
+        @flags["profile"] = true if value # a view's spans are written where the body is lowered (Body#profile_view)
       when :merge_query_params
         # Rails' params: query_parameters.merge(request_parameters), so a form field the body lacks is read from the
         # query string (the body wins a key both carry, a list included).
@@ -3613,7 +4660,7 @@ module AxumDsl
       end
     end
 
-    # `set :layout, :app`: every render that names no `layout:` gets this view, and `layout: nil` opts out.
+    # `set :layout, :app`: every render that names no `layout:` gets this view, and `layout: false` opts out.
     # The layout is read and checked here, once, so a setting that names a view which is not there, is not
     # `.html`, or writes no `{{ yield }}` is refused at the setting rather than at each render that inherits
     # it. Its markers are read again per render, where the locals are checked against them. The layout is a
@@ -3622,7 +4669,7 @@ module AxumDsl
       return unless srv["layout"]
 
       node = @layout_node
-      view = Views.load(srv["layout"], srv["views"] || Views::DEFAULT_DIR, Views.folder(@path), bad: ->(m) { bad(node, m) })
+      view = Views.load(srv["layout"], srv["views"] || Views.default_dir(@path), Views.folder(@path), bad: ->(m) { bad(node, m) })
       unless view.yields
         bad(node, "#{view.rel} has no `{{ yield }}`, so the layout would drop the view it wraps; " \
                   "a layout writes the view where its `{{ yield }}` is")
@@ -3663,7 +4710,7 @@ module AxumDsl
       return unless st
       bad(st, "unsupported #{nodename(st)} in `#{ctx}` block") unless st.is_a?(Prism::StatementsNode)
       st.body.each do |n|
-        next yield(n, nil, nil, nil) if n.is_a?(Prism::DefNode) && %i[top controller model record].include?(ctx)
+        next yield(n, nil, nil, nil) if n.is_a?(Prism::DefNode) && %i[top controller model record concern].include?(ctx)
 
         p, k, b = call(n, ctx)
         yield n, p, k, b
@@ -3675,6 +4722,7 @@ module AxumDsl
       where = ctx == :top ? "the top level" : "`#{ctx}`"
       bad(node, "unsupported #{nodename(node)} in #{where} (only DSL calls are allowed)") unless node.is_a?(Prism::CallNode)
       variants = AxumDsl.sig_variants(node.name)
+      bad(node, "`#{node.name}` is not supported yet: a model declares `before_create`, `after_create`, `after_create_commit`, `after_update_commit`, `after_destroy_commit` and `after_save_commit` callbacks only (docs/database.md, \"Callbacks\")") if ctx == :model && NOT_YET_CALLBACKS.include?(node.name)
       bad(node, "unknown DSL call `#{node.name}` (valid in #{where}: #{calls_in(ctx).join(", ")})", word: node.name, from: calls_in(ctx)) if variants.empty?
       sig = AxumDsl.sig(node.name, ctx)
       if sig.nil?
@@ -3683,6 +4731,9 @@ module AxumDsl
       bad(node.receiver, "`#{node.name}` takes no receiver") if node.receiver
       if node.block && sig[:pos].include?(:lambda)
         bad(node.block, "`#{node.name}` takes its body as a lambda, not a block: write `#{node.name} :name, -> { where(...) }` or `#{node.name} :name, ->(arg) { where(...) }`")
+      end
+      if (new_name = sig[:renamed_to])
+        bad(node, "`#{node.name}` is now `#{new_name}` (Rails' name)")
       end
       pos, kw = args(node, sig)
       note_declaration(node, pos, kw) if @types
@@ -3731,6 +4782,16 @@ module AxumDsl
 
     def value(node, want)
       return field_type_expr(node) if want == :fieldtype
+      if want == :errclass
+        name = case node
+               when Prism::ConstantReadNode then node.name.to_s
+               when Prism::ConstantPathNode then node.full_name
+               else bad(node, "expected an error class such as ActiveRecord::RecordNotFound, got #{nodename(node)}")
+               end
+        bad(node, "panics are not rescued; `rescue_from StandardError` takes every failure a body can raise") if name == "Exception"
+        bad(node, "`#{name}` is not an error a body can raise", word: name, from: Body::Rescue::CLASSES.keys) unless Body::Rescue::CLASSES.key?(name)
+        return name
+      end
       if want == :default
         # A field default: a scalar literal, or a flat list of them for a list field.
         return node.elements.map { |el| value(el, :lit) } if node.is_a?(Prism::ArrayNode)
@@ -3831,9 +4892,9 @@ module AxumDsl
         end
         return out
       end
-      if want == :camel_or_actions || want == :str_or_actions
+      if want == :camel_or_actions || want == :str_or_actions || want == :private_or_actions
         # `resources`: one value for every action (`params: :RoomPath`), or a hash by action (`params: { edit: :BotPath }`).
-        each = want == :camel_or_actions ? :camel : :str
+        each = { camel_or_actions: :camel, str_or_actions: :str, private_or_actions: [:private] }.fetch(want)
         return value(node, each) unless node.is_a?(Prism::HashNode)
 
         out = {}
@@ -3843,6 +4904,33 @@ module AxumDsl
           bad(el, "`#{key}` is not one of the seven resource actions: #{RESOURCE_ACTIONS.join(', ')}", word: key, from: RESOURCE_ACTIONS) unless RESOURCE_ACTIONS.include?(key)
           bad(el, "duplicate action #{key}") if out.key?(key)
           out[key] = value(el.value, each)
+        end
+        return out
+      end
+      if want == :snakes_or_actions
+        # `resources` `skip:`: the same list for every action (`skip: [:authenticate]`), or a list by action (`skip: { new: [:authenticate] }`).
+        return value(node, :snakes) unless node.is_a?(Prism::HashNode)
+
+        out = {}
+        node.elements.each do |el|
+          bad(el, "unsupported #{nodename(el)} in a by-action hash (write `new: [:authenticate]`)") unless el.is_a?(Prism::AssocNode) && el.key.is_a?(Prism::SymbolNode)
+          key = el.key.unescaped
+          bad(el, "`#{key}` is not one of the seven resource actions: #{RESOURCE_ACTIONS.join(', ')}", word: key, from: RESOURCE_ACTIONS) unless RESOURCE_ACTIONS.include?(key)
+          bad(el, "duplicate action #{key}") if out.key?(key)
+          out[key] = value(el.value, :snakes)
+        end
+        return out
+      end
+      if want == :actions
+        # `resources` `actions:`: the def a resource action reaches when it is not named for it, `actions: { create: :test_notification }`.
+        bad(node, "expected a hash by action such as { create: :test_notification }, got #{nodename(node)}") unless node.is_a?(Prism::HashNode)
+        out = {}
+        node.elements.each do |el|
+          bad(el, "unsupported #{nodename(el)} in `actions:` (write `create: :def_name`)") unless el.is_a?(Prism::AssocNode) && el.key.is_a?(Prism::SymbolNode)
+          key = el.key.unescaped
+          bad(el, "`#{key}` is not one of the seven resource actions: #{RESOURCE_ACTIONS.join(', ')}", word: key, from: RESOURCE_ACTIONS) unless RESOURCE_ACTIONS.include?(key)
+          bad(el, "duplicate action #{key}") if out.key?(key)
+          out[key] = value(el.value, :snake)
         end
         return out
       end
@@ -3862,6 +4950,48 @@ module AxumDsl
         bad(node, "expected a model name such as :Room or \"Account::Bot\", got #{nodename(node)}") unless name
         bad(node, "a model is named like a Rails one: \"Room\" or \"Account::Bot\"") unless name.match?(CONTROLLER_NAME)
         return name
+      end
+      if want == :enum_values
+        # `enum :role, %i[member bot]` (values 0, 1, ...) or `{ active: 0, deactivated: 1 }`: { "value" => integer } in the order written.
+        out = {}
+        add = lambda do |el, int, strs = false|
+          bad(el, "an enum value is a snake_case symbol, got #{nodename(el)}") unless (el.is_a?(Prism::SymbolNode) || (strs && el.is_a?(Prism::StringNode))) && el.unescaped.match?(SNAKE)
+          bad(el, "enum value `#{el.unescaped}` is a Rust keyword") if RUST_KW.include?(el.unescaped)
+          bad(el, "enum gives `#{el.unescaped}` twice") if out.key?(el.unescaped)
+          out[el.unescaped] = int
+        end
+        if node.is_a?(Prism::ArrayNode)
+          node.elements.each_with_index { |el, i| add.call(el, i) }
+        elsif node.is_a?(Prism::HashNode)
+          node.elements.each do |el|
+            bad(el, "an enum hash is `value: integer` or `value: \"string\"` pairs, `{ active: 0, deactivated: 1 }`") unless el.is_a?(Prism::AssocNode) && (el.value.is_a?(Prism::IntegerNode) || el.value.is_a?(Prism::StringNode))
+            add.call(el.key, el.value.is_a?(Prism::IntegerNode) ? el.value.value : el.value.unescaped)
+          end
+          bad(node, "an enum's values are all integers or all strings, not a mix") if out.values.map(&:class).uniq.size > 1
+        elsif node.is_a?(Prism::CallNode) && node.name == :index_by && node.receiver.is_a?(Prism::ArrayNode) && node.arguments.nil? &&
+              node.block.is_a?(Prism::BlockArgumentNode) && node.block.expression.is_a?(Prism::SymbolNode) && node.block.expression.unescaped == "itself"
+          node.receiver.elements.each { |el| add.call(el, el.unescaped, true) if el.is_a?(Prism::StringNode) || bad(el, "`index_by(&:itself)` of an enum takes a list of strings, `%w[a b]`, got #{nodename(el)}") }
+        else
+          bad(node, "expected an array of symbols such as %i[member bot], a hash such as { active: 0, deactivated: 1 }, or %w[a b].index_by(&:itself) (the values are their names; `index_by` takes nothing but `&:itself`), got #{nodename(node)}")
+        end
+        return out
+      end
+      if want == :enum_prefix
+        return true if node.is_a?(Prism::TrueNode)
+
+        bad(node, "`prefix:` is a snake_case symbol such as `:involved_in`, or true for the column name, got #{nodename(node)}") unless node.is_a?(Prism::SymbolNode) && node.unescaped.match?(SNAKE)
+        return node.unescaped
+      end
+      if want == :callback_body
+        bad(node, "`before_create :#{node.respond_to?(:unescaped) ? node.unescaped : "name"}` names a method, which a model does not have: write the block, `before_create { self.token ||= Random.uuid }`") unless node.is_a?(Prism::LambdaNode)
+        return node
+      end
+      if want == :condition
+        # `if:`/`unless:` of a filter: a method name (`unless: :safe_request?`) or a lambda (`unless: -> { request.get? }`).
+        return node if node.is_a?(Prism::LambdaNode)
+
+        bad(node, "`if:`/`unless:` is a predicate def's name such as `:safe_request?` or a lambda such as `-> { request.get? }`, got #{nodename(node)}") unless node.is_a?(Prism::SymbolNode) && node.unescaped.match?(/\A[a-z_][a-z0-9_]*[?]?\z/)
+        return node.unescaped
       end
       if want == :lambda
         bad(node, "expected a lambda such as `-> { where(...) }` or `->(arg) { where(...) }`, got #{nodename(node)}") unless node.is_a?(Prism::LambdaNode)

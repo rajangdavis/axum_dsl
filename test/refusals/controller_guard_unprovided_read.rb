@@ -7,8 +7,8 @@ params :P do
 end
 
 controller "Things" do
-  before :set_thing, only: [:index], provides: :thing
-  before :ensure_thing, only: [:show]
+  before_action :set_thing, only: [:index], provides: :thing
+  before_action :ensure_thing, only: [:show]
 
   get "/a/:id", params: :P, action: :index do
     text(thing)

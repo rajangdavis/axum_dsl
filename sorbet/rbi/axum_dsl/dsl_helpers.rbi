@@ -15,6 +15,20 @@ class ServerScope
   def twice(s); end
 end
 
+class McpScope
+  sig { params(a: Integer, b: Integer).returns(Integer) }
+  def add(a, b); end
+
+  sig { params(id: Integer).returns(T::Boolean) }
+  def known(id); end
+
+  sig { params(s: String).returns(String) }
+  def shout(s); end
+
+  sig { params(s: String).returns(String) }
+  def twice(s); end
+end
+
 class ToolScope
   sig { params(a: Integer, b: Integer).returns(Integer) }
   def add(a, b); end

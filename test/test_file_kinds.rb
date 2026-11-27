@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 # The file kinds a use_dsl file may be (`fragment`, `model`, `controller`, with the name taken from the path), a
-# current's `reader:` (current_user) and the `flash` declaration (redirect(..., notice:/alert:) and take_flash).
+# current's `reader:` (current_user) and the `flash` declaration (redirect_to(..., notice:/alert:) and take_flash).
 #
 #   ruby -Ilib test/test_file_kinds.rb
 require "minitest/autorun"
@@ -44,7 +44,7 @@ class TestFileKinds < Minitest::Test
 
   CONTROLLER = <<~RB
     controller do
-      before :guard, only: [:show]
+      before_action :guard, only: [:show]
       get "/things", action: :index do
         "all"
       end
@@ -98,8 +98,8 @@ class TestFileKinds < Minitest::Test
   RB
 
   CURRENT = <<~RB
-    before :authenticate do
-      return redirect("/login") if current_user.nil?
+    before_action :authenticate do
+      return redirect_to("/login") if current_user.nil?
       "continue"
     end
     current :user, returns: :string?, required: :authenticate, reader: :current_user do
@@ -123,7 +123,7 @@ class TestFileKinds < Minitest::Test
   def test_the_flash_writes_a_suffix_and_take_flash_reads_it_once
     main = emit(COOKIES + FLASH + <<~RB)
       get "/save" do
-        redirect("/page", notice: :saved)
+        redirect_to("/page", notice: :saved)
       end
       get "/page" do
         f = take_flash
@@ -139,11 +139,49 @@ class TestFileKinds < Minitest::Test
 
   def test_flash_refusals
     route = ->(body) { COOKIES + FLASH + "get \"/x\" do\n  #{body}\nend\n" }
-    assert_includes refused(route.("redirect(\"/\", notice: :gone)")), "`notice: :gone` is not a flash notice (declared notices: saved)"
-    assert_includes refused(route.("redirect(\"/\", alert: :nope)")), "`alert: :nope` is not a flash alert"
-    assert_includes refused(route.("redirect(\"/\", notice: :saved, alert: :gone)")), "a redirect carries one flash message"
+    assert_includes refused(route.("redirect_to(\"/\", notice: :gone)")), "`notice: :gone` is not a flash notice (declared notices: saved)"
+    assert_includes refused(route.("redirect_to(\"/\", alert: :nope)")), "`alert: :nope` is not a flash alert"
+    assert_includes refused(route.("redirect_to(\"/\", notice: :saved, alert: :gone)")), "a redirect carries one flash message"
     assert_includes refused(COOKIES + "get \"/x\" do\n  f = take_flash\n  f.text\nend\n"), "take_flash needs a `flash cookie:"
     assert_includes refused(COOKIES + "flash cookie: \"_s\"\nget \"/\" do\n  \"x\"\nend\n"), "flash declares no message"
     assert_includes refused(COOKIES + FLASH + FLASH + "get \"/\" do\n  \"x\"\nend\n"), "duplicate `flash`"
+  end
+
+  LAYOUT_VIEWS = {
+    "views/app.html" => "<title>{{ yield :title }}</title>{% if flash.on %}<b>{% if flash.alert %}!{% endif %}{{ flash.text }}</b>{% endif %}{{ yield }}",
+    "views/frame.html" => "<frame>{{ yield }}</frame>",
+    "views/page.html" => "{% content_for :title %}Hi{% endcontent_for %}<p>x</p>"
+  }.freeze
+
+  def test_a_layout_reads_the_flash_record_a_render_passes
+    main = emit(COOKIES + FLASH + "set :layout, :app\nget \"/p\" do\n  render :page, locals: { flash: take_flash }\nend\n", LAYOUT_VIEWS)
+    assert_includes main, "axum_dsl_flash_split"
+    assert_includes main, "<title>"
+  end
+
+  def test_a_layout_reads_the_flash_record_a_view_local_gives
+    main = emit(COOKIES + FLASH + "set :layout, :app\nview_local :flash do\n  take_flash\nend\nget \"/p\" do\n  render :page\nend\n", LAYOUT_VIEWS)
+    assert_includes main, "let __vl_flash ="
+  end
+
+  def test_the_frame_layout_drops_the_title_region
+    main = emit(COOKIES + FLASH + "set :layout, :app\nset :turbo_frame_layout, :frame\nview_local :flash do\n  take_flash\nend\nget \"/p\" do\n  render :page\nend\n", LAYOUT_VIEWS)
+    assert_includes main, "axum_dsl_turbo_frame_request"
+    assert_includes main, "<frame>"
+  end
+
+  def test_no_flash_and_flash_now_are_records_that_touch_no_cookie
+    main = emit(COOKIES + FLASH + "set :layout, :app\nview_local :flash do\n  no_flash\nend\nget \"/p\" do\n  render :page\nend\nget \"/q\" do\n  render :page, locals: { flash: flash_now(alert: \"Nope\") }\nend\nget \"/r\" do\n  render :page, locals: { flash: take_flash }\nend\n", LAYOUT_VIEWS)
+    assert_includes main, "AxumDslFlash::default()"
+    assert_includes main, 'AxumDslFlash { on: true, alert: true, key: String::new(), text: "Nope".to_string() }'
+    assert_equal 1, main.scan("let (__bare, __flash) =").size, "only the route that takes the flash reads the cookie"
+  end
+
+  def test_no_flash_and_flash_now_refusals
+    route = ->(body) { COOKIES + FLASH + "get \"/x\" do\n  f = #{body}\n  f.text\nend\n" }
+    assert_includes refused(COOKIES + "get \"/x\" do\n  f = no_flash\n  f.text\nend\n"), "no_flash needs a `flash cookie:"
+    assert_includes refused(route.("no_flash(1)")), "no_flash takes no arguments"
+    assert_includes refused(route.("flash_now")), "flash_now takes one message as a string"
+    assert_includes refused(route.("flash_now(alert: 1)")), "flash_now takes one message as a string"
   end
 end

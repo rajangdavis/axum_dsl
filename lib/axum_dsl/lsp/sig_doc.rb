@@ -17,8 +17,10 @@ module AxumDsl
         snake: "a snake_case symbol",
         camel: "a CamelCase symbol (the name of something the file declares)",
         model_name: "a model name, a symbol such as :Room or a string such as \"Account::Bot\"",
+        callback_body: "a block or a lambda that assigns columns: `{ self.token ||= Random.uuid }`",
         lambda: "a lambda such as `-> { where(...) }` or `->(arg) { where(...) }`",
         column: "a snake_case symbol, a Rust keyword allowed (the name of a table column)",
+        errclass: "a Rails error class such as ActiveRecord::RecordNotFound, ActiveRecord::RecordNotUnique, ActiveSupport::MessageVerifier::InvalidSignature, KeyError, RuntimeError or StandardError",
         fieldtype: "a field type",
         htypes: "a list of helper argument types",
         helper_kw: "a keyword parameter table such as `{ limit: [:i32, false] }`",
@@ -74,8 +76,8 @@ module AxumDsl
 
       # The declarations allowed inside the block of `name`. There are five :decls blocks: `params`,
       # `record` and `table`, whose blocks hold fields, `model`, whose block holds its own declarations, and
-      # `fragment`, whose block holds the top-level declarations.
-      def block_calls(name) = declarations_for(%i[params record table model].include?(name) ? name : :top)
+      # `fragment`, whose block holds the top-level declarations; `resources` holds `collection` and `member`, and those hold routes.
+      def block_calls(name) = declarations_for(%i[params record table model resources collection member].include?(name) ? name : :top)
 
       def context_doc(where)
         Array(where).map { |c| c == :top ? "the top level" : "`#{c}`" }.join(" or ")

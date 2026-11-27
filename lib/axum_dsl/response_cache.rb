@@ -36,26 +36,13 @@ module AxumDsl
 
     # The Cargo.toml dependency line, led by a newline like the others. flate2 is also needed here because a
     # gzip client's cached body is compressed at admission (when :front is in use).
-    def deps(ir) = used?(ir) ? "\nsha2 = \"0.10\"\nflate2 = \"1\"" : ""
+    def deps(ir) = used?(ir) ? "\nsha2 = \"0.10\"\nflate2 = { version = \"1\", default-features = false, features = [\"zlib-rs\", \"runtime_detection\"] }" : ""
 
-    # The extractors a cached route's handler takes ahead of its params: what the lookup keys on.
-    def extractors
-      ["::axum::Extension(__cache_ticket): ::axum::Extension<AxumDslCacheTicket>",
-       "__cache_method: ::axum::http::Method",
-       "__cache_uri: ::axum::http::Uri",
-       "__cache_headers: ::axum::http::HeaderMap"]
+    # Per-route layer wrapping a cached handler: borrows &request (zero HeaderMap/Uri/Method clones) and answers
+    # cache hits before any route extractors (HeaderMap, Path, Query) run.
+    def serve_layer_expr(path)
+      "::axum::middleware::from_fn(|req, next| axum_dsl_cache_serve(#{AxumDsl.rstr(path)}, req, next))"
     end
-
-    # The first statement of a cached route's handler: a hit is answered here, a miss goes on with what admission needs.
-    def lookup_lines(path)
-      ["    let __cache_admit = match axum_dsl_cache_lookup(#{AxumDsl.rstr(path)}, __cache_ticket.0, &__cache_method, &__cache_uri, &__cache_headers) {",
-       "        AxumDslCacheOutcome::Hit(cached) => return cached,",
-       "        AxumDslCacheOutcome::Miss(admit) => admit,",
-       "    };"]
-    end
-
-    # The call that ends a cached route's handler.
-    def admit_line = "    axum_dsl_cache_admit(__cache_admit, response).await"
 
     # The statement db_open ends with: open the observer on the same file, sized from the setting when there is one.
     def open_line(ir)
@@ -101,14 +88,23 @@ module AxumDsl
           bytes: usize,
       }
 
+      struct AxumDslCacheObserver {
+          db: rusqlite::Connection,
+          seen: i64,
+      }
+
       // One global lock holding the observer connection and running two `PRAGMA data_version` calls per hit was the
-      // ceiling of every cached route. The generation is now an atomic read without a lock: this process's own
-      // commits bump it (axum_dsl_cache_note_commit, from db_after_write, before the write returns) and a thread
-      // that owns the read-only observer connection polls data_version every millisecond for the commits of other
-      // processes, so one of those can be served stale for up to about 1 ms. Hits take only the read lock.
+      // ceiling of every cached route. The generation is an atomic read without a lock: own commits bump generation
+      // atomically and wake the observer off the writer thread (axum_dsl_cache_note_commit, from db_after_write),
+      // while the observer thread owns the RO connection and polls data_version every 1 ms for external commits
+      // (skipping a second bump when an own commit woke it and nothing was admitted under that generation yet).
+      // Concurrent misses on the same (generation, key) coalesce via `inflight`.
       struct AxumDslCache {
           generation: ::std::sync::atomic::AtomicU64,
+          admitted_generation: ::std::sync::atomic::AtomicU64,
+          wake_observer: ::std::sync::mpsc::SyncSender<()>,
           entries: ::std::sync::RwLock<AxumDslCacheEntries>,
+          inflight: ::std::sync::Mutex<::std::collections::HashMap<(u64, [u8; 32]), ::tokio::sync::watch::Receiver<bool>>>,
           capacity: usize,
       }
 
@@ -131,26 +127,43 @@ module AxumDsl
               .map_err(|e| format!("database {path}: response cache observer: {e}"))?;
           let capacity = (megabytes as usize).saturating_mul(1024 * 1024);
           let entries = AxumDslCacheEntries {
-              generation: 0,
+              generation: 1,
               entries: ::std::collections::HashMap::new(),
               order: ::std::collections::VecDeque::new(),
               bytes: 0,
           };
-          let cache = AxumDslCache { generation: ::std::sync::atomic::AtomicU64::new(0), entries: ::std::sync::RwLock::new(entries), capacity };
+          let (wake_tx, wake_rx) = ::std::sync::mpsc::sync_channel::<()>(1);
+          let cache = AxumDslCache {
+              generation: ::std::sync::atomic::AtomicU64::new(1),
+              admitted_generation: ::std::sync::atomic::AtomicU64::new(0),
+              wake_observer: wake_tx,
+              entries: ::std::sync::RwLock::new(entries),
+              inflight: ::std::sync::Mutex::new(::std::collections::HashMap::new()),
+              capacity,
+          };
           if AXUM_DSL_CACHE.set(cache).is_err() {
               return Ok(());
           }
+          let mut obs = AxumDslCacheObserver { db, seen: data_version };
           ::std::thread::Builder::new()
               .name("db-cache-observer".into())
               .spawn(move || {
-                  let mut seen = data_version;
+                  let Some(cache) = AXUM_DSL_CACHE.get() else { return };
                   loop {
-                      ::std::thread::sleep(::std::time::Duration::from_millis(1));
+                      let woken_by_own = wake_rx.recv_timeout(::std::time::Duration::from_millis(1)).is_ok();
+                      let gen_before = cache.generation.load(::std::sync::atomic::Ordering::Acquire);
                       // An observer error cannot say what changed, so it counts as a commit.
-                      let current = db.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0)).unwrap_or(seen.wrapping_add(1));
-                      if current != seen {
-                          seen = current;
-                          axum_dsl_cache_note_commit();
+                      let current = obs
+                          .db
+                          .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                          .unwrap_or(obs.seen.wrapping_add(1));
+                      if current != obs.seen {
+                          obs.seen = current;
+                          let admitted = cache.admitted_generation.load(::std::sync::atomic::Ordering::Acquire);
+                          if !woken_by_own || admitted >= gen_before {
+                              cache.generation.fetch_add(1, ::std::sync::atomic::Ordering::Release);
+                              db_table_gen_bump_all();
+                          }
                       }
                   }
               })
@@ -158,15 +171,16 @@ module AxumDsl
           Ok(())
       }
 
-      // A commit: a new generation, so every entry made before it becomes unreachable.
+      // An own commit: advance generation atomically before the write returns and wake the observer off the writer thread.
       fn axum_dsl_cache_note_commit() {
           if let Some(cache) = AXUM_DSL_CACHE.get() {
-              cache.generation.fetch_add(1, ::std::sync::atomic::Ordering::SeqCst);
+              cache.generation.fetch_add(1, ::std::sync::atomic::Ordering::Release);
+              let _ = cache.wake_observer.try_send(());
           }
       }
 
       fn axum_dsl_cache_version() -> Option<u64> {
-          Some(AXUM_DSL_CACHE.get()?.generation.load(::std::sync::atomic::Ordering::SeqCst))
+          Some(AXUM_DSL_CACHE.get()?.generation.load(::std::sync::atomic::Ordering::Acquire))
       }
 
       // Read on the way in, before any filter: a commit during a filter or the body can then never give an old
@@ -213,11 +227,11 @@ module AxumDsl
           let mut any: Option<f64> = None;
           for part in accept_encoding.split(',') {
               let mut pieces = part.split(';');
-              let coding = pieces.next().unwrap_or("").trim().to_ascii_lowercase();
+              let coding = pieces.next().unwrap_or("").trim();
               let quality = pieces
                   .find_map(|piece| piece.trim().strip_prefix("q=").map(|value| value.trim().parse::<f64>().unwrap_or(0.0)))
                   .unwrap_or(1.0);
-              if coding == "gzip" {
+              if coding.eq_ignore_ascii_case("gzip") {
                   gzip = Some(quality);
               } else if coding == "*" {
                   any = Some(quality);
@@ -241,18 +255,44 @@ module AxumDsl
           field(&generation.to_le_bytes());
           field(route.as_bytes());
           field(b"GET");
-          field(uri.to_string().as_bytes());
-          let mut names: Vec<_> = headers.keys().collect();
-          names.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-          for name in names {
-              if matches!(name.as_str(), "if-none-match" | "if-modified-since" | "x-request-id" | "x-request-start") {
-                  continue;
+          if uri.scheme().is_none() && uri.authority().is_none() {
+              field(uri.path_and_query().map_or("", |pq| pq.as_str()).as_bytes());
+          } else {
+              field(uri.to_string().as_bytes());
+          }
+          let count = headers.keys_len();
+          if count <= 32 {
+              let mut stack: [Option<&::axum::http::header::HeaderName>; 32] = [None; 32];
+              let mut len = 0usize;
+              for name in headers.keys() {
+                  if matches!(name.as_str(), "if-none-match" | "if-modified-since" | "x-request-id" | "x-request-start") {
+                      continue;
+                  }
+                  stack[len] = Some(name);
+                  len += 1;
               }
-              field(name.as_str().as_bytes());
-              for value in headers.get_all(name) {
-                  field(value.as_bytes());
+              stack[..len].sort_unstable_by(|a, b| a.unwrap().as_str().cmp(b.unwrap().as_str()));
+              for slot in &stack[..len] {
+                  let name = slot.unwrap();
+                  field(name.as_str().as_bytes());
+                  for value in headers.get_all(name) {
+                      field(value.as_bytes());
+                  }
+                  field(b"");
               }
-              field(b"");
+          } else {
+              let mut names: Vec<_> = headers.keys().collect();
+              names.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+              for name in names {
+                  if matches!(name.as_str(), "if-none-match" | "if-modified-since" | "x-request-id" | "x-request-start") {
+                      continue;
+                  }
+                  field(name.as_str().as_bytes());
+                  for value in headers.get_all(name) {
+                      field(value.as_bytes());
+                  }
+                  field(b"");
+              }
           }
           if length > AXUM_DSL_CACHE_MAX_KEY_INPUT {
               return None;
@@ -260,11 +300,29 @@ module AxumDsl
           Some(digest.finalize().into())
       }
 
-      // What admission needs after a miss: the generation the request started in, and its key.
+      // RAII guard for singleflight: removes the in-flight key and wakes every coalesced waiter on drop,
+      // whether the leader populated the cache, returned early (redirect/204/error), panicked, or was cancelled.
+      struct AxumDslCacheFlight {
+          generation: u64,
+          key: [u8; 32],
+          tx: ::tokio::sync::watch::Sender<bool>,
+      }
+
+      impl Drop for AxumDslCacheFlight {
+          fn drop(&mut self) {
+              if let Some(cache) = AXUM_DSL_CACHE.get() {
+                  cache.inflight.lock().unwrap_or_else(|p| p.into_inner()).remove(&(self.generation, self.key));
+              }
+              let _ = self.tx.send(true);
+          }
+      }
+
+      // What admission needs after a miss: the generation the request started in, its key, and its singleflight guard.
       struct AxumDslCacheAdmit {
           generation: u64,
           key: [u8; 32],
           gzip: bool,
+          _flight: AxumDslCacheFlight,
       }
 
       enum AxumDslCacheOutcome {
@@ -273,7 +331,7 @@ module AxumDsl
       }
 
       fn axum_dsl_cache_get(cache: &AxumDslCache, generation: u64, key: &[u8; 32]) -> Option<::std::sync::Arc<AxumDslCacheEntry>> {
-          if cache.generation.load(::std::sync::atomic::Ordering::SeqCst) != generation {
+          if cache.generation.load(::std::sync::atomic::Ordering::Acquire) != generation {
               return None;
           }
           let inner = cache.entries.read().unwrap_or_else(|p| p.into_inner());
@@ -287,25 +345,46 @@ module AxumDsl
           Some(entry)
       }
 
+      fn axum_dsl_cache_hit_response(entry: &::std::sync::Arc<AxumDslCacheEntry>, headers: &::axum::http::HeaderMap) -> ::axum::response::Response {
+          // The same rule as a route's own etag(...): a listed If-None-Match answers 304 with no body.
+          if let Some(etag) = entry.headers.get(::axum::http::header::ETAG) {
+              let not_modified = headers
+                  .get(::axum::http::header::IF_NONE_MATCH)
+                  .and_then(|value| value.to_str().ok())
+                  .zip(etag.to_str().ok())
+                  .map(|(value, etag)| value.split(',').any(|tag| tag.trim() == etag))
+                  .unwrap_or(false);
+              if not_modified {
+                  let mut response = ::axum::response::IntoResponse::into_response(::axum::http::StatusCode::NOT_MODIFIED);
+                  response.headers_mut().insert(::axum::http::header::ETAG, etag.clone());
+                  return response;
+              }
+          }
+          let mut response = ::axum::response::Response::new(::axum::body::Body::from(entry.body.clone()));
+          *response.status_mut() = entry.status;
+          *response.headers_mut() = entry.headers.clone();
+          response
+      }
+
       // The generation is checked under the entries lock: an own commit bumps it before its write returns, so an
       // old render is never admitted under the next generation.
-      fn axum_dsl_cache_put(cache: &AxumDslCache, admit: AxumDslCacheAdmit, entry: AxumDslCacheEntry) {
+      fn axum_dsl_cache_put(cache: &AxumDslCache, generation: u64, key: [u8; 32], entry: AxumDslCacheEntry) {
           if entry.size > cache.capacity {
               return;
           }
           let mut inner = cache.entries.write().unwrap_or_else(|p| p.into_inner());
-          if cache.generation.load(::std::sync::atomic::Ordering::SeqCst) != admit.generation {
+          if cache.generation.load(::std::sync::atomic::Ordering::Acquire) != generation {
               return;
           }
-          if inner.generation != admit.generation {
-              inner.generation = admit.generation;
+          if inner.generation != generation {
+              inner.generation = generation;
               inner.entries.clear();
               inner.order.clear();
               inner.bytes = 0;
           }
-          if let Some(old) = inner.entries.remove(&admit.key) {
+          if let Some(old) = inner.entries.remove(&key) {
               inner.bytes -= old.size;
-              inner.order.retain(|key| *key != admit.key);
+              inner.order.retain(|existing| *existing != key);
           }
           while inner.bytes + entry.size > cache.capacity {
               let Some(oldest) = inner.order.pop_front() else { break };
@@ -314,13 +393,15 @@ module AxumDsl
               }
           }
           inner.bytes += entry.size;
-          inner.order.push_back(admit.key);
-          inner.entries.insert(admit.key, ::std::sync::Arc::new(entry));
+          inner.order.push_back(key);
+          inner.entries.insert(key, ::std::sync::Arc::new(entry));
+          cache.admitted_generation.fetch_max(generation, ::std::sync::atomic::Ordering::Release);
       }
 
       // The first thing a cached route does, after every `before` filter has let the request through, so an
-      // entry is never served to a request the filters would have stopped.
-      fn axum_dsl_cache_lookup(
+      // entry is never served to a request the filters would have stopped. Concurrent misses on the same
+      // (generation, key) wait for the single leader to populate the cache instead of stampeding the database.
+      async fn axum_dsl_cache_lookup(
           route: &str,
           generation: Option<u64>,
           method: &::axum::http::Method,
@@ -332,33 +413,50 @@ module AxumDsl
               return AxumDslCacheOutcome::Miss(None);
           }
           let Some(key) = axum_dsl_cache_key(generation, route, uri, headers) else { return AxumDslCacheOutcome::Miss(None) };
+          if let Some(entry) = axum_dsl_cache_get(cache, generation, &key) {
+              return AxumDslCacheOutcome::Hit(axum_dsl_cache_hit_response(&entry, headers));
+          }
+          // If a commit already moved generation forward since cache_begin, skip singleflight and admission:
+          // coalescing on a superseded generation stalls waiters behind a leader whose put will be discarded.
+          if cache.generation.load(::std::sync::atomic::Ordering::Acquire) != generation {
+              return AxumDslCacheOutcome::Miss(None);
+          }
           let gzip = AXUM_DSL_CACHE_GZIP
               && headers
                   .get(::axum::http::header::ACCEPT_ENCODING)
                   .and_then(|value| value.to_str().ok())
                   .is_some_and(axum_dsl_cache_accepts_gzip);
-          if let Some(entry) = axum_dsl_cache_get(cache, generation, &key) {
-              // The same rule as a route's own etag(...): a listed If-None-Match answers 304 with no body.
-              if let Some(etag) = entry.headers.get(::axum::http::header::ETAG) {
-                  let not_modified = headers
-                      .get(::axum::http::header::IF_NONE_MATCH)
-                      .and_then(|value| value.to_str().ok())
-                      .zip(etag.to_str().ok())
-                      .map(|(value, etag)| value.split(',').any(|tag| tag.trim() == etag))
-                      .unwrap_or(false);
-                  if not_modified {
-                      let mut response = ::axum::response::IntoResponse::into_response(::axum::http::StatusCode::NOT_MODIFIED);
-                      response.headers_mut().insert(::axum::http::header::ETAG, etag.clone());
-                      return AxumDslCacheOutcome::Hit(response);
-                  }
-              }
-              let mut response = ::axum::response::Response::new(::axum::body::Body::from(entry.body.clone()));
-              *response.status_mut() = entry.status;
-              *response.headers_mut() = entry.headers.clone();
-              return AxumDslCacheOutcome::Hit(response);
+          enum AxumDslCacheSlot {
+              Hit(::std::sync::Arc<AxumDslCacheEntry>),
+              Wait(::tokio::sync::watch::Receiver<bool>),
+              Lead(AxumDslCacheFlight),
           }
-          // Even if a concurrent commit made the get miss, the put checks the original generation again.
-          AxumDslCacheOutcome::Miss(Some(AxumDslCacheAdmit { generation, key, gzip }))
+          let slot = {
+              let mut inflight = cache.inflight.lock().unwrap_or_else(|p| p.into_inner());
+              if let Some(entry) = axum_dsl_cache_get(cache, generation, &key) {
+                  AxumDslCacheSlot::Hit(entry)
+              } else if let Some(rx) = inflight.get(&(generation, key)) {
+                  AxumDslCacheSlot::Wait(rx.clone())
+              } else {
+                  let (tx, rx) = ::tokio::sync::watch::channel(false);
+                  inflight.insert((generation, key), rx);
+                  AxumDslCacheSlot::Lead(AxumDslCacheFlight { generation, key, tx })
+              }
+          };
+          match slot {
+              AxumDslCacheSlot::Hit(entry) => AxumDslCacheOutcome::Hit(axum_dsl_cache_hit_response(&entry, headers)),
+              AxumDslCacheSlot::Wait(mut rx) => {
+                  let _ = rx.wait_for(|done| *done).await;
+                  if let Some(entry) = axum_dsl_cache_get(cache, generation, &key) {
+                      return AxumDslCacheOutcome::Hit(axum_dsl_cache_hit_response(&entry, headers));
+                  }
+                  AxumDslCacheOutcome::Miss(None)
+              }
+              AxumDslCacheSlot::Lead(flight) => {
+                  // Even if a concurrent commit made the get miss, the put checks the original generation again.
+                  AxumDslCacheOutcome::Miss(Some(AxumDslCacheAdmit { generation, key, gzip, _flight: flight }))
+              }
+          }
       }
 
       // The last thing a cached route does: keep a finished 200 whose body is in memory and small.
@@ -416,8 +514,24 @@ module AxumDsl
               expires: ::std::time::Instant::now() + AXUM_DSL_CACHE_TTL,
               size,
           };
-          axum_dsl_cache_put(cache, admit, entry);
+          axum_dsl_cache_put(cache, admit.generation, admit.key, entry);
+          drop(admit._flight);
           ::axum::response::Response::from_parts(parts, ::axum::body::Body::from(bytes))
+      }
+
+      // Per-route cache middleware: runs after all `before` filters and before the route handler's extractors.
+      async fn axum_dsl_cache_serve(
+          route: &'static str,
+          request: ::axum::extract::Request,
+          next: ::axum::middleware::Next,
+      ) -> ::axum::response::Response {
+          let ticket = request.extensions().get::<AxumDslCacheTicket>().and_then(|t| t.0);
+          let admit = match axum_dsl_cache_lookup(route, ticket, request.method(), request.uri(), request.headers()).await {
+              AxumDslCacheOutcome::Hit(cached) => return cached,
+              AxumDslCacheOutcome::Miss(admit) => admit,
+          };
+          let response = next.run(request).await;
+          axum_dsl_cache_admit(admit, response).await
       }
     RS
   end

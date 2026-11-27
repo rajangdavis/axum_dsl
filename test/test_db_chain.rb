@@ -184,12 +184,12 @@ class TestDbChain < Minitest::Test
 
   def test_where_not
     assert_equal "SELECT id FROM rooms WHERE kind <> 'direct' AND name IS NOT NULL AND archived <> 1",
-                 sql_of(%(query :ids, args: {}, returns: list(:RoomId) do where_not(kind: "direct", name: nil, archived: true).select(:id) end), record: :id)
+                 sql_of(%(query :ids, args: {}, returns: list(:RoomId) do where.not(kind: "direct", name: nil, archived: true).select(:id) end), record: :id)
   end
 
   def test_a_list_of_literals_is_in
     assert_equal "SELECT id FROM rooms WHERE id IN (1, 2, 3) AND kind NOT IN ('a', 'b')",
-                 sql_of(%(query :ids, args: {}, returns: list(:RoomId) do where(id: [1, 2, 3]).where_not(kind: ["a", "b"]).select(:id) end), record: :id)
+                 sql_of(%(query :ids, args: {}, returns: list(:RoomId) do where(id: [1, 2, 3]).where.not(kind: ["a", "b"]).select(:id) end), record: :id)
   end
 
   def test_comparisons
@@ -203,7 +203,7 @@ class TestDbChain < Minitest::Test
     assert_equal "SELECT id FROM rooms WHERE id IN (SELECT value FROM json_each('[' || :ids || ']'))",
                  sql_of(%(query :ids, args: { ids: :string }, returns: list(:RoomId) do where(id: in_ids(arg(:ids))).select(:id) end), record: :id)
     assert_equal "SELECT id FROM rooms WHERE id NOT IN (SELECT value FROM json_each('[' || :ids || ']'))",
-                 sql_of(%(query :ids, args: { ids: :string }, returns: list(:RoomId) do where_not(id: in_ids(arg(:ids))).select(:id) end), record: :id)
+                 sql_of(%(query :ids, args: { ids: :string }, returns: list(:RoomId) do where.not(id: in_ids(arg(:ids))).select(:id) end), record: :id)
   end
 
   # --- joins and scopes -------------------------------------------------------------------------------------------------
@@ -271,7 +271,7 @@ class TestDbChain < Minitest::Test
                  sql_of(%(query :n, args: {}, returns: :i64 do where(kind: "direct").count end))
     assert_equal "SELECT COUNT(*) FROM rooms", sql_of("query :n, args: {}, returns: :i64 do count end")
     assert_equal "SELECT EXISTS(SELECT 1 FROM rooms WHERE id = :id)",
-                 sql_of("query :any, args: { id: :i64 }, returns: :bool do where(id: arg(:id)).exists end")
+                 sql_of("query :any, args: { id: :i64 }, returns: :bool do where(id: arg(:id)).exists? end")
     assert_equal "SELECT name FROM rooms WHERE id = :id LIMIT 1",
                  sql_of("query :room_name, args: { id: :i64 }, returns: :string? do where(id: arg(:id)).pick(:name) end")
   end
@@ -309,9 +309,9 @@ class TestDbChain < Minitest::Test
 
   def test_touch_delete_update_and_update_all
     assert_equal "UPDATE rooms SET updated_at = #{NOW} WHERE id = :id",
-                 sql_of("execute :touch_room, args: { id: :i64 } do where(id: arg(:id)).touch end")
+                 sql_of("execute :touch_room, args: { id: :i64 } do where(id: arg(:id)).touch_all end")
     assert_equal "DELETE FROM rooms WHERE id = :id",
-                 sql_of("execute :drop_room, args: { id: :i64 } do where(id: arg(:id)).delete end")
+                 sql_of("execute :drop_room, args: { id: :i64 } do where(id: arg(:id)).delete_all end")
     assert_equal "UPDATE rooms SET name = :name, updated_at = CASE WHEN name IS NOT :name THEN #{NOW} ELSE updated_at END WHERE id = :id",
                  sql_of("execute :rename, args: { id: :i64, name: :string } do where(id: arg(:id)).update(name: arg(:name)) end")
     assert_equal "UPDATE rooms SET name = :name WHERE id = :id",
@@ -322,27 +322,44 @@ class TestDbChain < Minitest::Test
 
   def test_insert_and_insert_returning
     assert_equal "INSERT INTO rooms (name, kind, created_at, updated_at) VALUES (:name, 'direct', #{NOW}, #{NOW})",
-                 sql_of(%(execute :add, args: { name: :string } do insert(name: arg(:name), kind: "direct") end))
+                 sql_of(%(execute :add, args: { name: :string } do insert!(name: arg(:name), kind: "direct") end))
     assert_equal "INSERT INTO rooms (name, kind, created_at, updated_at) VALUES (:name, 'direct', #{NOW}, #{NOW}) RETURNING id",
-                 sql_of(%(query :add, args: { name: :string }, returns: :i64 do insert(name: arg(:name), kind: "direct", returning: :id) end))
+                 sql_of(%(query :add, args: { name: :string }, returns: :i64 do insert!(name: arg(:name), kind: "direct", returning: :id) end))
   end
 
-  # --- subrelations and EXISTS ------------------------------------------------------------------------------------------
+  # Rails' names: `insert` skips a duplicate and `insert!` raises on one, and the ends of the chain are `exists?`,
+  # `delete_all` and `touch_all`.
+  def test_a_bare_insert_skips_duplicates_as_rails_does
+    assert_equal "INSERT OR IGNORE INTO rooms (name, kind, created_at, updated_at) VALUES (:name, 'direct', #{NOW}, #{NOW})",
+                 sql_of(%(execute :add, args: { name: :string } do insert(name: arg(:name), kind: "direct") end))
+    refuses(%(execute :add, args: { name: :string } do insert(name: arg(:name), kind: "direct", on_duplicate: :skip) end),
+            "`insert` already skips duplicates; drop `on_duplicate: :skip`")
+    refuses(%(execute :add, args: { name: :string } do insert!(name: arg(:name), kind: "direct", on_duplicate: :skip) end),
+            "`insert!` raises on a duplicate, so it takes no `on_duplicate:`")
+  end
+
+  def test_the_old_ends_of_the_chain_are_refused_with_rails_names
+    refuses("query :any, args: { id: :i64 }, returns: :bool do where(id: arg(:id)).exists end", "`exists` is `exists?` here, as in Rails")
+    refuses("execute :drop_room, args: { id: :i64 } do where(id: arg(:id)).delete end", "`delete` is `delete_all` here, as in Rails")
+    refuses("execute :touch_room, args: { id: :i64 } do where(id: arg(:id)).touch end", "`touch` is `touch_all` here, as in Rails")
+  end
+
+  # --- subrelations and EXISTS --------------------------------------------------------------------------------------
 
   def test_a_subrelation_is_in_and_not_in
     assert_equal "UPDATE rooms SET updated_at = #{NOW} WHERE id IN (SELECT room_id FROM memberships WHERE user_id = :u)",
-                 sql_of("execute :touch_of, args: { u: :i64 } do where(id: Membership.where(user_id: arg(:u)).select(:room_id)).touch end")
+                 sql_of("execute :touch_of, args: { u: :i64 } do where(id: Membership.where(user_id: arg(:u)).select(:room_id)).touch_all end")
     assert_equal "DELETE FROM rooms WHERE id NOT IN (SELECT room_id FROM memberships)",
-                 sql_of("execute :purge, args: {} do where_not(id: Membership.select(:room_id)).delete end")
+                 sql_of("execute :purge, args: {} do where.not(id: Membership.select(:room_id)).delete_all end")
     assert_equal "DELETE FROM rooms WHERE id IN (SELECT id FROM rooms WHERE kind = 'direct')",
-                 sql_of(%(execute :purge, args: {} do where(id: Room.where(kind: "direct").select(:id)).delete end))
+                 sql_of(%(execute :purge, args: {} do where(id: Room.where(kind: "direct").select(:id)).delete_all end))
     assert_equal "DELETE FROM rooms WHERE id IN (SELECT room_id AS rid FROM memberships ORDER BY id DESC LIMIT 1)",
-                 sql_of("execute :purge, args: {} do where(id: Membership.order(id: :desc).limit(1).select(rid: :room_id)).delete end")
+                 sql_of("execute :purge, args: {} do where(id: Membership.order(id: :desc).limit(1).select(rid: :room_id)).delete_all end")
   end
 
   def test_a_subrelation_may_join_and_be_mixed_with_other_conditions
     assert_equal "DELETE FROM rooms WHERE kind = 'a' AND id IN (SELECT memberships.room_id AS room_id FROM memberships JOIN rooms ON rooms.id = memberships.room_id WHERE rooms.kind = 'direct')",
-                 sql_of(%(execute :purge, args: {} do where(kind: "a").where(id: Membership.joins(:room).where(rooms: { kind: "direct" }).select(:room_id)).delete end))
+                 sql_of(%(execute :purge, args: {} do where(kind: "a").where(id: Membership.joins(:room).where(rooms: { kind: "direct" }).select(:room_id)).delete_all end))
   end
 
   def test_a_comparison_with_a_subrelation_is_a_scalar_subquery
@@ -354,11 +371,23 @@ class TestDbChain < Minitest::Test
 
   def test_where_exists_correlates_by_the_association_keys
     assert_equal "UPDATE rooms SET updated_at = #{NOW} WHERE EXISTS (SELECT 1 FROM memberships WHERE memberships.room_id = rooms.id AND memberships.user_id = :u)",
-                 sql_of("execute :touch_of, args: { u: :i64 } do where_exists(:memberships, user_id: arg(:u)).touch end")
+                 sql_of("execute :touch_of, args: { u: :i64 } do where_exists(:memberships, user_id: arg(:u)).touch_all end")
     assert_equal "SELECT COUNT(*) FROM rooms WHERE NOT EXISTS (SELECT 1 FROM memberships WHERE memberships.room_id = rooms.id)",
                  sql_of("query :lonely, args: {}, returns: :i64 do where_not_exists(:memberships).count end")
     assert_equal "SELECT COUNT(*) FROM rooms WHERE EXISTS (SELECT 1 FROM attachments WHERE attachments.record_id = rooms.id AND attachments.record_type = 'Room')",
                  sql_of("query :with_files, args: {}, returns: :i64 do where_exists(:attachments).count end")
+  end
+
+  def test_where_exists_and_where_not_exists_are_noticed_as_not_rails
+    # AxumDsl.read resets the notes, so both spellings are read in one file
+    decls = "query :lonely, args: {}, returns: :i64 do where_not_exists(:memberships).count end\nquery :with, args: {}, returns: :i64 do where_exists(:memberships).count end\n"
+    read(source(decls, routes: %(get "/x" do\n  (lonely + with).to_s\nend\n))) { |_ir, _file| }
+    notes = AxumDsl::Notify.notes.select { |n| n.code == "N-DEPRECATED-FEATURE" }
+    assert_equal ["`where_not_exists` is not Rails; use Rails' `where.not(id: Sub.select(:fk))` (NOT IN matches no row if any fk is NULL, unlike NOT EXISTS)",
+                  "`where_exists` is not Rails; use Rails' `where(id: Sub.select(:fk))`"], notes.map(&:message)
+    assert notes.all? { |n| n.path.to_s.end_with?(".axum.rb") && n.line.positive? }, notes.map(&:path).inspect
+    read(source("query :lonely, args: {}, returns: :i64 do where.not(id: Membership.select(:room_id)).count end\n", routes: %(get "/x" do\n  lonely.to_s\nend\n))) { |_ir, _file| }
+    assert_empty AxumDsl::Notify.notes.select { |n| n.code == "N-DEPRECATED-FEATURE" }
   end
 
   def test_where_exists_takes_the_values_where_takes
@@ -367,7 +396,7 @@ class TestDbChain < Minitest::Test
   end
 
   def test_subrelation_and_exists_refusals
-    decl = ->(chain) { "execute :purge, args: {} do #{chain}.delete end" }
+    decl = ->(chain) { "execute :purge, args: {} do #{chain}.delete_all end" }
     bad = lambda do |body, text, extra: ""|
       refused(source("#{body}\n", routes: %(get "/x" do\n  #{call_for(body)}\nend\n)) + extra, text)
     end
@@ -429,7 +458,7 @@ class TestDbChain < Minitest::Test
     refuses("query :n, args: {}, returns: :i64 do left_joins(:memberships).joins(:memberships).count end", "`:memberships` is already joined")
     refuses("query :n, args: {}, returns: :i64 do left_joins(:nope).count end", "has no association `:nope`")
     refuses("query :n, args: {}, returns: :i64 do where(memberships: { user_id: 1 }).count end", "`memberships` is not joined")
-    refuses("execute :purge, args: {} do left_joins(:memberships).delete end", "a delete can not have joins")
+    refuses("execute :purge, args: {} do left_joins(:memberships).delete_all end", "a delete can not have joins")
   end
 
   def test_or_joins_everything_so_far_with_the_argument
@@ -454,24 +483,24 @@ class TestDbChain < Minitest::Test
     assert_equal "SELECT rooms.id AS id #{MEMBERS} WHERE (memberships.user_id = :u) OR (rooms.kind = 'direct')",
                  sql_of(%(query :ids, args: { u: :i64 }, returns: list(:RoomId) do joins(:memberships).where(memberships: { user_id: arg(:u) }).or(where(kind: "direct")).select(:id) end), record: :id)
     assert_equal "UPDATE rooms SET updated_at = #{NOW} WHERE (id = 1) OR (id = 2)",
-                 sql_of("execute :touch_two, args: {} do where(id: 1).or(where(id: 2)).touch end")
+                 sql_of("execute :touch_two, args: {} do where(id: 1).or(where(id: 2)).touch_all end")
   end
 
   def test_or_refusals
-    only = "`or` takes a chain of `where`, `where_not`, `where_exists`, `where_not_exists` and scopes that only add conditions"
-    refuses("execute :purge, args: {} do joins(:memberships).or(where(id: 1)).delete end", "`or` needs a condition before it")
-    refuses("execute :purge, args: {} do where(id: 1).or.delete end", "`or` takes one chain of conditions")
-    refuses("execute :purge, args: {} do where(id: 1).or(where(id: 2), where(id: 3)).delete end", "`or` takes one chain of conditions")
-    refuses("execute :purge, args: {} do where(id: 1).or(joins(:memberships)).delete end", "#{only}; `joins` can not be in it")
-    refuses("execute :purge, args: {} do where(id: 1).or(left_joins(:memberships)).delete end", "#{only}; `left_joins` can not be in it")
-    refuses("execute :purge, args: {} do where(id: 1).or(where(id: 2).select(:id)).delete end", "#{only}; `select` can not be in it")
-    refuses("execute :purge, args: {} do where(id: 1).or(where(id: 2).order(:id)).delete end", "#{only}; `order` can not be in it")
-    refuses("execute :purge, args: {} do where(id: 1).or(where(id: 2).limit(1)).delete end", "#{only}; `limit` can not be in it")
+    only = "`or` takes a chain of `where`, `where.not`, `where_exists`, `where_not_exists` and scopes that only add conditions"
+    refuses("execute :purge, args: {} do joins(:memberships).or(where(id: 1)).delete_all end", "`or` needs a condition before it")
+    refuses("execute :purge, args: {} do where(id: 1).or.delete_all end", "`or` takes one chain of conditions")
+    refuses("execute :purge, args: {} do where(id: 1).or(where(id: 2), where(id: 3)).delete_all end", "`or` takes one chain of conditions")
+    refuses("execute :purge, args: {} do where(id: 1).or(joins(:memberships)).delete_all end", "#{only}; `joins` can not be in it")
+    refuses("execute :purge, args: {} do where(id: 1).or(left_joins(:memberships)).delete_all end", "#{only}; `left_joins` can not be in it")
+    refuses("execute :purge, args: {} do where(id: 1).or(where(id: 2).select(:id)).delete_all end", "#{only}; `select` can not be in it")
+    refuses("execute :purge, args: {} do where(id: 1).or(where(id: 2).order(:id)).delete_all end", "#{only}; `order` can not be in it")
+    refuses("execute :purge, args: {} do where(id: 1).or(where(id: 2).limit(1)).delete_all end", "#{only}; `limit` can not be in it")
     refuses("query :n, args: {}, returns: :i64 do where(id: 1).or(where(id: 2).count).count end", "#{only}; `count` can not be in it")
-    refuses("execute :purge, args: {} do where(id: 1).or(where(id: 2).or(where(id: 3))).delete end", "#{only}; `or` can not be in it")
-    refuses("execute :purge, args: { u: :i64 } do where(id: 1).or(visible_to(arg(:u))).delete end", "scope `visible_to` does more than add conditions (joins, select, order or limit), so `or` can not take it")
-    refuses("execute :purge, args: { u: :i64 } do where(id: 1).or(where(id: arg(:zz))).delete end", "`arg(:zz)` is not in `args:`")
-    refuses("execute :purge, args: { u: :i64 } do where(id: 1).or(where(id: 2)).delete end", "`args:` declares `u` but the chain never uses `arg(:u)`")
+    refuses("execute :purge, args: {} do where(id: 1).or(where(id: 2).or(where(id: 3))).delete_all end", "#{only}; `or` can not be in it")
+    refuses("execute :purge, args: { u: :i64 } do where(id: 1).or(visible_to(arg(:u))).delete_all end", "scope `visible_to` does more than add conditions (joins, select, order or limit), so `or` can not take it")
+    refuses("execute :purge, args: { u: :i64 } do where(id: 1).or(where(id: arg(:zz))).delete_all end", "`arg(:zz)` is not in `args:`")
+    refuses("execute :purge, args: { u: :i64 } do where(id: 1).or(where(id: 2)).delete_all end", "`args:` declares `u` but the chain never uses `arg(:u)`")
   end
 
   def test_order_by_a_joined_column_and_an_expr
@@ -490,11 +519,11 @@ class TestDbChain < Minitest::Test
   end
 
   def test_order_refusals
-    refuses("execute :purge, args: {} do order(col(:users, :name)).delete end", "`users` is not joined")
-    refuses("execute :purge, args: {} do order(expr(:nope)).delete end", "no `expr :nope` is declared")
-    refuses("execute :purge, args: {} do order(expr(:now, :users)).delete end", "expr `now` has no `of:`")
-    refuses("execute :purge, args: {} do joins(:users).order(col(:users, :name) => :up).delete end", "an order direction is `:asc`, `:desc` or `:nocase`")
-    refuses("execute :purge, args: {} do joins(:users).order(col(:users, :nope) => :desc).delete end", "table `users` has no column `nope`")
+    refuses("execute :purge, args: {} do order(col(:users, :name)).delete_all end", "`users` is not joined")
+    refuses("execute :purge, args: {} do order(expr(:nope)).delete_all end", "no `expr :nope` is declared")
+    refuses("execute :purge, args: {} do order(expr(:now, :users)).delete_all end", "expr `now` has no `of:`")
+    refuses("execute :purge, args: {} do joins(:users).order(col(:users, :name) => :up).delete_all end", "an order direction is `:asc`, `:desc` or `:nocase`")
+    refuses("execute :purge, args: {} do joins(:users).order(col(:users, :nope) => :desc).delete_all end", "table `users` has no column `nope`")
   end
 
   # --- coalesce of an expr, a comparison with an expr, a condition on an association -------------------------------------------
@@ -573,7 +602,7 @@ class TestDbChain < Minitest::Test
   AS_RELATIONS = <<~'RB'
     query :room_for_user, args: { user_id: :i64, id: :i64 }, returns: :RoomName? do visible_to(arg(:user_id)).where(id: arg(:id)).select(:id, name: coalesce(:name, "")) end
     query :room_count, args: {}, returns: :i64 do count end
-    execute :touch_room, args: { id: :i64 } do where(id: arg(:id)).touch end
+    execute :touch_room, args: { id: :i64 } do where(id: arg(:id)).touch_all end
   RB
 
   AS_SQL = <<~RB
@@ -620,14 +649,14 @@ class TestDbChain < Minitest::Test
       queries.each { |q| assert_equal "#{file}:#{q['line']}", q["at"] }
       plain = queries.map { |q| q.reject { |k, _| %w[at line].include?(k) } }
       assert_equal [
-        { "name" => "room_for_user", "kind" => "query", "args" => [%w[user_id i64], %w[id i64]], "sql" => ROOM_FOR_USER,
-          "shape" => "one", "record" => "RoomName", "fields" => %w[id name], "rtype" => "opt<struct:RoomName>" },
         { "name" => "room_count", "kind" => "query", "args" => [], "sql" => ROOM_COUNT,
           "shape" => "scalar", "type" => "i64", "nilable" => false, "rtype" => "i64" },
+        { "name" => "room_for_user", "kind" => "query", "args" => [%w[user_id i64], %w[id i64]], "sql" => ROOM_FOR_USER,
+          "shape" => "one", "record" => "RoomName", "fields" => %w[id name], "rtype" => "opt<struct:RoomName>" },
         { "name" => "touch_room", "kind" => "execute", "args" => [%w[id i64]], "sql" => TOUCH_ROOM,
           "shape" => "execute", "rtype" => "i64" }
       ], plain
-      assert_equal %w[name kind args sql at line shape record fields rtype], queries.first.keys
+      assert_equal %w[name kind args sql at line shape record fields rtype], queries.find { |q| q["name"] == "room_for_user" }.keys
     end
   end
 
@@ -635,7 +664,7 @@ class TestDbChain < Minitest::Test
     statements = <<~RB
       query :a_count, args: {}, returns: :i64 do count end
       query :b_count, args: {}, returns: :i64, sql: "SELECT COUNT(*) FROM rooms WHERE id > 0"
-      execute :c_touch, args: { id: :i64 } do where(id: arg(:id)).touch end
+      execute :c_touch, args: { id: :i64 } do where(id: arg(:id)).touch_all end
       execute :d_drop, args: { id: :i64 }, sql: "DELETE FROM rooms WHERE id = :id"
     RB
     routes = %w[a_count b_count].map { |n| %(get "/#{n}" do\n  #{n}.to_s\nend\n) }.join +
@@ -648,7 +677,7 @@ class TestDbChain < Minitest::Test
     end
   end
 
-  # --- last, offset, distinct, insert(on_duplicate:), insert_from ------------------------------------------------------------
+  # --- last, offset, distinct, insert, insert_from ------------------------------------------------------------
 
   def test_last_takes_the_last_rows_of_the_order_in_that_order
     assert_equal "SELECT id FROM (SELECT id, created_at AS _o1, id AS _o2 FROM rooms ORDER BY created_at DESC, id DESC LIMIT :n) ORDER BY _o1, _o2",
@@ -668,8 +697,8 @@ class TestDbChain < Minitest::Test
     refuses("query :n, args: { n: :string }, returns: list(:Rd) do order(:id).last(arg(:n)).select(:id) end", "`last` takes an :i64 argument, `n` is :string")
     refuses("query :n, args: {}, returns: :i64 do order(:id).last(3).count end", "`last` gives the last rows as a list")
     refuses("query :n, args: {}, returns: :Rd? do order(:id).last(3).select(:id) end", "`last` gives the last rows as a list")
-    refuses("execute :purge, args: {} do order(:id).last(3).delete end", "`last`, `offset` and `distinct` read rows")
-    refuses("execute :purge, args: {} do where(id: Room.order(:id).last(3).select(:id)).delete end", "a subquery can not use last")
+    refuses("execute :purge, args: {} do order(:id).last(3).delete_all end", "`last`, `offset` and `distinct` read rows")
+    refuses("execute :purge, args: {} do where(id: Room.order(:id).last(3).select(:id)).delete_all end", "a subquery can not use last")
   end
 
   def test_offset_follows_limit
@@ -691,23 +720,23 @@ class TestDbChain < Minitest::Test
     assert_equal "SELECT DISTINCT kind FROM rooms ORDER BY kind",
                  sql_of("query :kinds, args: {}, returns: list(:RoomKind) do distinct.select(:kind).order(:kind) end")
     assert_equal "DELETE FROM rooms WHERE kind IN (SELECT DISTINCT kind FROM rooms WHERE archived = 1)",
-                 sql_of("execute :purge, args: {} do where(kind: Room.distinct.where(archived: true).select(:kind)).delete end")
+                 sql_of("execute :purge, args: {} do where(kind: Room.distinct.where(archived: true).select(:kind)).delete_all end")
   end
 
   def test_distinct_refusals
     refuses("query :n, args: {}, returns: :i64 do distinct.count end", "count takes a relation without distinct")
-    refuses("query :n, args: {}, returns: :bool do distinct.exists end", "exists takes a relation without distinct")
+    refuses("query :n, args: {}, returns: :bool do distinct.exists? end", "exists takes a relation without distinct")
     refuses("query :n, args: {}, returns: list(:Rd) do distinct(:id).select(:id) end", "`distinct` takes no arguments")
-    refuses("execute :purge, args: {} do distinct.delete end", "`last`, `offset` and `distinct` read rows")
-    refuses("execute :purge, args: {} do where(id: 1).or(where(id: 2).distinct).delete end", "`or` takes a chain of")
-    refuses("execute :purge, args: {} do where(id: 1).or(distinct).delete end", "`distinct` can not be in it")
+    refuses("execute :purge, args: {} do distinct.delete_all end", "`last`, `offset` and `distinct` read rows")
+    refuses("execute :purge, args: {} do where(id: 1).or(where(id: 2).distinct).delete_all end", "`or` takes a chain of")
+    refuses("execute :purge, args: {} do where(id: 1).or(distinct).delete_all end", "`distinct` can not be in it")
   end
 
   def test_insert_on_duplicate_skip
     assert_equal "INSERT OR IGNORE INTO rooms (name, kind, archived, created_at, updated_at) VALUES (:n, 'x', 0, #{NOW}, #{NOW})",
-                 sql_of(%(execute :add, args: { n: :string } do insert(name: arg(:n), kind: "x", archived: false, on_duplicate: :skip) end))
+                 sql_of(%(execute :add, args: { n: :string } do insert(name: arg(:n), kind: "x", archived: false) end))
     assert_equal "INSERT OR IGNORE INTO rooms (kind, name, archived, created_at, updated_at) VALUES ('x', :n, 0, #{NOW}, #{NOW}) RETURNING id",
-                 sql_of(%(query :add, args: { n: :string }, returns: :i64 do insert(kind: "x", name: arg(:n), archived: false, on_duplicate: :skip, returning: :id) end))
+                 sql_of(%(query :add, args: { n: :string }, returns: :i64 do insert(kind: "x", name: arg(:n), archived: false, returning: :id) end))
   end
 
   def test_on_duplicate_refusals
@@ -775,7 +804,7 @@ class TestDbChain < Minitest::Test
     assert_equal "SELECT id FROM rooms WHERE (rooms.archived = 1)",
                  sql_of(%(query :ids, args: {}, returns: list(:RoomId) do where(expr(:archived_flag)).select(:id) end), record: :id)
     assert_equal "SELECT id FROM rooms WHERE kind = 'direct' AND NOT (rooms.archived = 1)",
-                 sql_of(%(query :ids, args: {}, returns: list(:RoomId) do where(kind: "direct").where_not(expr(:archived_flag)).select(:id) end), record: :id)
+                 sql_of(%(query :ids, args: {}, returns: list(:RoomId) do where(kind: "direct").where.not(expr(:archived_flag)).select(:id) end), record: :id)
     assert_equal "SELECT id FROM rooms WHERE (kind = 'direct') OR ((rooms.archived = 1))",
                  sql_of(%(query :ids, args: {}, returns: list(:RoomId) do where(kind: "direct").or(where(expr(:archived_flag))).select(:id) end), record: :id)
   end
@@ -861,5 +890,26 @@ class TestDbChain < Minitest::Test
     models = read(src) { |ir, _file| AxumDsl::Db::Models.from_ir(ir["models"], ir["exprs"], AxumDsl::Db::Schema.from_ir(ir["tables"])) }
     assert_equal({ "who" => "i64" }, models.expr(:owned_by)[:args])
     assert_nil models.expr(:now)[:args]
+  end
+
+  # `def self.banned?(ip) = exists?(ip_address: ip)` (docs/database.md, "Class predicates"): a model class predicate is a
+  # one-chain `exists?` statement, called `Model.predicate?(value)`; the argument type is the compared column's.
+  def test_a_class_predicate_is_an_exists_statement_called_on_the_model
+    decl = "def self.direct?(k) = exists?(kind: k)\n"
+    src = source(decl, routes: %(get "/x" do\n  Room.direct?("direct").to_s\nend\n))
+    read(src) do |ir, _file|
+      q = ir["queries"].first
+      assert_equal "SELECT EXISTS(SELECT 1 FROM rooms WHERE kind = :k)", q["sql"]
+      assert_equal [["k", "string"]], q["args"]
+    end
+    assert_includes rust(src), "room_direct_predicate"
+  end
+
+  def test_a_class_predicate_refusals
+    route = %(get "/x" do\n  Room.direct?("a").to_s\nend\n)
+    refused(source("def self.direct(k) = exists?(kind: k)\n", routes: route), "class method `direct` of Room must end in `?`")
+    refused(source("def self.direct?(k) = count\n", routes: route), "`count` gives :i64, but `returns:` says :bool")
+    refused(source("def self.direct?(k) = exists?(kind: k)\n", routes: %(get "/x" do\n  Room.direct?.to_s\nend\n)), "takes 1 argument")
+    refused(source("def self.direct?(k) = exists?(kind: k)\n", routes: %(get "/x" do\n  Room.nope?(1).to_s\nend\n)), "unknown constant")
   end
 end

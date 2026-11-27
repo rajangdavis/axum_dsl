@@ -1,28 +1,28 @@
 #!/bin/sh
-# L5 end to end for the view-rendering service the DSL generates from examples/views.axum.rb: start the
+# L5 end to end for the view-rendering service the DSL generates from examples/views/config/application.rbst: start the
 # built binary, speak HTTP to it, and check the whole view surface -- a page rendered inside the layout, a
 # partial (views/form_field.html) inlined for the form's two fields with different arguments, the `{% raw %}`
 # region copied byte for byte from views/layout.html, an escaped marker, an unescaped (`|raw`) one, the two
-# `render` options the example uses (`layout: nil` and `layout: :other`), a `{% if %}`/`{% else %}` true in
+# `render` options the example uses (`layout: false` and `layout: :other`), a `{% if %}`/`{% else %}` true in
 # one request and false in the other, a sanitised Action Text body whose markup is kept and whose script and
 # `javascript:` URL are not, and the rule that separates a view from `static`: no `.html` file is copied into
 # the crate, the view's text is compiled into src/main.rs.
 # Exit zero only when every check passed. Needs curl (or ruby).
 #
 # The service is started from this directory rather than the crate's, because nothing is read at run time:
-# unlike examples/assets.axum.rb there is no copied file behind it, which is the last check below.
+# unlike examples/assets/config/application.rbst there is no copied file behind it, which is the last check below.
 #
 # usage: sh test/e2e_views.sh [CRATE_DIR]      (default /tmp/axum_dsl_views-out)
-# Build the crate first:  ruby exe/axum_dsl build examples/views.axum.rb -o /tmp/axum_dsl_views-out
+# Build the crate first:  ruby exe/axum_dsl build examples/views/config/application.rbst -o /tmp/axum_dsl_views-out
 set -eu
 
 dir=${1:-/tmp/axum_dsl_views-out}
 host=127.0.0.1
-port=8091     # examples/views.axum.rb: `set :port, 8091`
-name=views    # examples/views.axum.rb: `server "views"` names the crate, so names this binary
+port=8091     # examples/views/config/application.rbst: `set :port, 8091`
+name=views    # examples/views/config/application.rbst: `server "views"` names the crate, so names this binary
 base="http://$host:$port"
 repo=$(dirname "$0")/..
-layout="$repo/examples/views/layout.html"
+layout="$repo/examples/views/app/views/layout.html"
 
 fail() { echo "FAIL: $1"; exit 1; }
 has() { command -v "$1" >/dev/null 2>&1; }
@@ -111,7 +111,7 @@ trap 'exit 129' HUP
 # reason to test somebody else's service.
 if listening; then
 	echo "FAIL: something is already listening on $host:$port, so the service under test cannot bind it."
-	echo "      examples/views.axum.rb fixes the port with \`set :port, 8091\`, and this test has no other."
+	echo "      examples/views/config/application.rbst fixes the port with \`set :port, 8091\`, and this test has no other."
 	echo "      Nothing was started by this test. Stop what holds $host:$port and run it again."
 	exit 1
 fi
@@ -253,7 +253,7 @@ want_post "a long tag-shaped name re-renders the form" "/signup" "name=%3Cscript
 holds "the caller's value is escaped inside the partial" 'value="&lt;script&gt;x&lt;/script&gt;"'
 holds "while the partial's id is its literal argument, in one input" 'id="name" name="name" value="&lt;script&gt;x&lt;/script&gt;"'
 
-# --- layout: nil and layout: :other -------------------------------------------------------------
+# --- layout: false and layout: :other -------------------------------------------------------------
 want_get "the fragment route is answered" "/signup/fragment" 200
 holds "it renders its own view" '<p class="fragment">Hello .</p>'
 hasnt "and no layout wrapped it" "<!doctype html>"
@@ -303,4 +303,4 @@ fi
 if [ "$failed" -ne 0 ]; then
 	fail "$failed of $((passed + failed)) checks failed"
 fi
-echo "OK: $passed checks passed: the form and the thanks page render inside views/layout.html, the form's two fields come from views/form_field.html with their own arguments (and only those), a bad POST re-renders the form with the check()'s message, a marker escapes a tag-shaped name while |raw writes the route's fragment as markup, the {% raw %} region is served byte for byte, layout: nil and layout: :other both work, a {% if %}/{% else %} serves one branch and not the other, {{ content|sanitize }} keeps an Action Text body's markup and drops its script and javascript: URL, and no .html file was copied into the crate"
+echo "OK: $passed checks passed: the form and the thanks page render inside views/layout.html, the form's two fields come from views/form_field.html with their own arguments (and only those), a bad POST re-renders the form with the check()'s message, a marker escapes a tag-shaped name while |raw writes the route's fragment as markup, the {% raw %} region is served byte for byte, layout: false and layout: :other both work, a {% if %}/{% else %} serves one branch and not the other, {{ content|sanitize }} keeps an Action Text body's markup and drops its script and javascript: URL, and no .html file was copied into the crate"

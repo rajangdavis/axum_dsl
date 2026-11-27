@@ -5,12 +5,12 @@ _See also: [README](../README.md), [The DSL](dsl.md), [The body language](body-l
 A service can keep state in a SQLite database. The design is SQL first: the SQL you write is the SQL that
 runs, byte for byte. There is no ORM, no query builder and no query language of the DSL's own. The compiler
 checks what it can without a database (the placeholders, the types, the calls); the server checks the rest
-once, as it starts, against the real database. `examples/notes.axum.rb` is the worked example, and
+once, as it starts, against the real database. `examples/notes/config/application.rbst` is the worked example, and
 `make e2e-notes` drives it.
 
 ```ruby
 database :sqlite, path: "notes.sqlite3", env: "DATABASE_PATH"   # env, when set, replaces path at startup
-migrations "notes/db/migrate"                                   # optional
+migrations "db/migrate"                                         # optional
 
 record :Note do
   field :id, :i64
@@ -39,6 +39,11 @@ get "/notes" do
   json(recent_notes(limit: 20))
 end
 ```
+
+A statement that returns a nilable row (`returns: :Note?`) has a raising form, `find_note!(id: 1)` (Rails' `find_by!` / `find`): the row
+itself, never nil, and a nil raises `ActiveRecord::RecordNotFound`. A `rescue_from ActiveRecord::RecordNotFound` (or a
+`begin ... rescue`) answers it; with none, Rails' default is the `not_found` body, else a plain 404. `find_note!` on a statement
+that is never nil is refused, and so is the bang inside a `transaction` or a law.
 
 ## The declarations
 
@@ -123,7 +128,7 @@ a number or a bool (a nil-able one when the value may be nil, which a view marke
 field).
 
 A method is pure: a `query` or `execute`, `current`, `setting`, `params`, a helper, a binding, `rust(...)`, `render`,
-`halt`, `redirect`, `raise` and `return` are refused in it, and so is a method that reaches itself, directly or
+`head`, `render`, `redirect_to`, `raise` and `return` are refused in it, and so is a method that reaches itself, directly or
 through others. A method takes no parameters yet (refused). A name is a field or a method, never both, and a method
 is declared once. Methods are not columns: `json(row)` leaves them out, and the startup column check and
 `--schema-check` ignore them. A record derived from a relation has none. In Rust a method is a function of the row's
@@ -182,7 +187,7 @@ A nil-able result follows the body language's rules for nil-able values (`|| def
 get "/notes/:id", params: :NoteId do
   note = find_note(id: params[:id])
   if note.nil?
-    halt(404, "no such note")
+    render plain: "no such note", status: :not_found
   else
     json(note)
   end
@@ -284,7 +289,7 @@ end
 
 A `table` declares one table of the database: its columns, in order, each a `field` with a scalar type
 (`:string`, `:i64`, `:f64`, `:bool`), and `optional: true` for a column that may be NULL. It is the schema source
-for the coming model layer; for now it only fills a registry (`Db::Schema`, kept in the IR under `"tables"`) and
+for [models](#models): it fills a registry (`Db::Schema`, kept in the IR under `"tables"`) and
 emits no Rust and no statement. It does not replace `record`: a `query` still returns a `record` (hand-written, or
 derived from a relation query, see [below](#queries-as-relations)), and an unused `table` is not refused. A column name may be a Rust keyword (`type`), since a table emits no struct.
 
@@ -334,6 +339,11 @@ and the missing thing. `Db::Models#association(model, name)` answers the resolve
 `destroy_plan(model)` the tree `Db::Rel.destroy` takes, from the `dependent:` declarations in declaration order; a
 cycle of `dependent: :destroy` is refused.
 
+`belongs_to :creator, model: :User, default: -> { current(:user) }` (or `.id`) is Rails' `default: -> { Current.user }`:
+a call of an insert statement of the model that leaves out `creator_id:` fills it from `current(:user).id` at the call
+site; an explicit `creator_id:` wins. It is read in a route or filter only (not inside a `transaction`, compute the id
+before it), and `current(:user)` must be non-nil there (`required: :<filter>`); `has_many` and `has_one` take no `default:`.
+
 A `has_one` may carry a fixed condition, as Rails writes it: `has_one :body_text, -> { where(name: "body") }, table:
 :action_text_rich_texts, as: :record`. The lambda holds one `where(column: literal, ...)` on the association's own table
 (a string, integer, `true` or `false`) and nothing else. The conditions become part of the ON clause of `joins` and
@@ -344,8 +354,7 @@ action_text_rich_texts.record_type = 'Message' AND action_text_rich_texts.name =
 and a column the table lacks is refused. `has_many` and `belongs_to` take no lambda.
 
 **Scopes.** `scope :name, -> { ... }` or `scope :name, ->(a, b) { ... }`, inside a `model` only (at the top level
-`scope path:` is still the route prefix). The lambda is kept as written, its parameter names and its body, and is not
-evaluated or checked yet. The parameters are plain required names, the lambda is not empty, the name is unique in the
+`scope path:` is still the route prefix). The lambda is kept as written, its parameter names and its body, and is inlined where a relation names the scope. The parameters are plain required names, the lambda is not empty, the name is unique in the
 model, and it is neither an association nor a relation operation (`where joins left_joins select order limit first all pick count
 exists insert update update_all touch delete destroy where_not where_exists where_not_exists or last offset distinct insert_from`). `scope(:name) { }` is refused.
 
@@ -410,7 +419,7 @@ model :Room, table: :rooms do
     count
   end
   execute :touch_room, args: { id: :i64 } do
-    where(id: arg(:id)).touch
+    where(id: arg(:id)).touch_all
   end
 end
 ```
@@ -418,15 +427,15 @@ end
 The operations, and nothing else:
 
 - `where(col: value, ...)`, and `where(association: { col: value })` for an association (or its table) that an earlier
-  `joins` joined; `where_not(...)` takes the same forms. `where(gt(:col, v))`, `gte`, `lt`, `lte` and `like` compare
+  `joins` joined; `where.not(...)` takes the same forms. `where(gt(:col, v))`, `gte`, `lt`, `lte` and `like` compare
   (no operators); the left side is a column, `col(:assoc, :column)` or a declared expression, `where(gt(expr(:name), arg(:x)))`
-  (`expr(:name, :assoc)` for a joined table's, as in `select`); `where_not` takes `column: value` pairs only.
+  (`expr(:name, :assoc)` for a joined table's, as in `select`); `where.not` takes `column: value` pairs only.
   A declared `:bool` expression is itself a condition, `where(expr(:visible_status, include_banned: arg(:b)))`, rendered
-  parenthesised, and `where_not(expr(:name))` negates it (`NOT (...)`); it also goes inside `or(where(...))`. An expr of
+  parenthesised, and `where.not(expr(:name))` negates it (`NOT (...)`); it also goes inside `or(where(...))`. An expr of
   another type is refused.
 - `where(...).or(where(...))`, as Rails: every condition so far is the left side, the argument's conditions (ANDed) the right
   side, and the two are parenthesised and joined with OR; conditions added after it are ANDed with the whole. The
-  argument is a chain written with the implicit receiver of `where`, `where_not`, `where_exists`, `where_not_exists`
+  argument is a chain written with the implicit receiver of `where`, `where.not`, `where_exists`, `where_not_exists`
   and scopes that only add conditions, nothing else (no `joins`, `select`, `order`, `limit`, no end of the chain, no
   second `or`), and `or` needs a condition before it. `arg(:name)` in it counts as a use.
   ```ruby
@@ -435,7 +444,7 @@ The operations, and nothing else:
   where(status: 0).or(where(status: 2)).where(role: arg(:role))
   # WHERE ((status = 0) OR (status = 2)) AND role = :role
   ```
-- `where_exists(:association, col: value, ...)` and `where_not_exists(...)` (EXISTS and NOT EXISTS, [below](#subrelations)).
+- `where(id: Sub.select(:fk))` and `where.not(id: Sub.select(:fk))` (IN and NOT IN, [below](#subrelations)). The spellings `where_exists(:association, col: value, ...)` and `where_not_exists(...)` (EXISTS and NOT EXISTS) are not Rails: they still compile, with an `N-DEPRECATED-FEATURE` notice.
 - A value is `arg(:name)` (declared in `args:`; every declared argument must be used somewhere), a string, integer,
   `true`, `false` or `nil` literal (`col: nil` is `IS NULL`), a list of such literals (`IN`), a [subrelation](#subrelations),
   or `in_ids(arg(:ids))`
@@ -468,7 +477,7 @@ The operations, and nothing else:
 - `offset(n)` and `offset(arg(:n))` (a non-negative integer or an `:i64` argument), after `limit`: `limit(10).offset(20)` is
   `LIMIT 10 OFFSET 20`. Refused without a `limit` before it.
 - `distinct`: `SELECT DISTINCT`. It is for the rows of a `query`, a subrelation and the source of `insert_from`; `count`
-  and `exists` refuse it, and an `execute` that changes rows refuses it, `last` and `offset`.
+  and `exists?` refuse it, and an `execute` that changes rows refuses it, `last` and `offset`.
 - A scope of the model by name with its arguments, `visible_to(arg(:user_id))`: its lambda is inlined, its parameters
   bound to the values given, where a value may stand. A scope may call other scopes, not itself.
 - A `pick` of an aggregate: `pick(group_concat(:col))` is `group_concat(col)` (comma-separated, SQLite's default) over the whole
@@ -486,15 +495,16 @@ The operations, and nothing else:
   # SELECT COALESCE(group_concat(blob_id), '') FROM active_storage_attachments WHERE record_type = 'Message' AND record_id = :message_id
   ```
 - The end of the chain. For a `query`: nothing (the rows; `returns: :Record?` is the first row and `list(:Record)` every
-  row, so `first` and `all` are not written), `count` (`:i64`), `exists` (`:bool`), `pick(:col)` or `pick(expr(:name))` (the column's or the expr's type with
-  `?`), or `insert(col: value, ..., returning: :id)` alone (the column's type). For an `execute`: `touch`, `delete`,
+  row, so `first` and `all` are not written), `count` (`:i64`), `exists?` (`:bool`), `pick(:col)` or `pick(expr(:name))` (the column's or the expr's type with
+  `?`), or `insert!(col: value, ..., returning: :id)` alone (the column's type). For an `execute`: `touch_all`, `delete_all`,
   `destroy`, `update(col: value, ...)` (moves `updated_at` too when the table has it and a value changes), `update_all(col: value, ...)` (does not; `col: nil` writes `col = NULL`, refused for a column that is not nil-able),
-  `insert(col: value, ...)` or `insert_from(Model.where(...), col: value, ...)` ([below](#insert-from-another-relation)). `destroy` is described [below](#destroy). `insert` takes `on_duplicate: :skip`
-  (Rails' `insert_all(..., on_duplicate: :skip)`), which renders `INSERT OR IGNORE INTO` and changes nothing else, `returning:`
-  and the timestamps included; any other value is refused. `insert_from` is [below](#insert-from-another-relation).
+  `insert(col: value, ...)`, `insert!(col: value, ...)` or `insert_from(Model.where(...), col: value, ...)` ([below](#insert-from-another-relation)). `destroy` is described [below](#destroy).
+  The names are Rails': `exists?`, `delete_all`, `touch_all` and `insert!` (raises on a duplicate); the old `exists`, `delete`, `touch` are refused with the new name. `insert(...)`
+  skips a duplicate, as Rails' `insert_all` does, which renders `INSERT OR IGNORE INTO` and changes nothing else, `returning:`
+  and the timestamps included; `insert` takes no `on_duplicate:` (it is refused: "`insert` already skips duplicates"), and `insert!` takes none either. `insert_from` is [below](#insert-from-another-relation).
 
-`created_at` and `updated_at` are stamped by `insert` when the table has them; `update` moves `updated_at` only when one of
-its values differs from the row's (as Rails' `update` does: `updated_at = CASE WHEN col IS NOT value ... END`), `touch` always. A relation `query` that returns a
+`created_at` and `updated_at` are stamped by `insert!` when the table has them; `update` moves `updated_at` only when one of
+its values differs from the row's (as Rails' `update` does: `updated_at = CASE WHEN col IS NOT value ... END`), `touch_all` always. A relation `query` that returns a
 record needs the record to have exactly the fields the relation selects, by name, type and optionality (the order does
 not matter, as the startup check matches columns by name); a mismatch is refused naming the field and both types. Two
 type differences are not mismatches: a `:time` field may be filled by a `:string` value and the other way round, and a `:bool` value
@@ -514,19 +524,51 @@ always). A `sql:` query never derives: its unknown record is still refused as "n
 name is declared, it is matched as described above and nothing is derived. There is only the `:Record?` (first row or
 nil) and `list(:Record)` form; a bare `:Record` is not a `returns:`.
 
+### Finders
+
+Rails' finders on a model constant work in a body: `Room.find(id)`, `Room.find_by(kind: "direct", archived: false)` and
+`Room.find_by!(id: id)`. Each is a [relation statement](#queries-as-relations) the compiler makes as if you had written it in the
+model: `where(col: arg(:col))` over every column of the table, returning the full model record (a [derived record](#queries-as-relations)
+named after the model, `:Room?`), the first row. The statement is named `room_find_by_id` / `room_find_by_kind_and_archived`
+(the model, then the columns), the calls with the same columns share one, and one nothing calls is not kept.
+
+- `find(id)` (the one id) and `find_by!(...)` raise `ActiveRecord::RecordNotFound` when no row matches, as the raising form of a
+  statement does; `find_by(...)` answers nil.
+- `find_by` takes keyword arguments, one per column; each column must exist in the model's table and be a scalar.
+- Anything else (`find` with no or several arguments, a block, `find_by` with a positional argument, a model with no table) is
+  refused. An association receiver, `current_user.rooms.find_by!(...)`, is not a finder of this kind and is unchanged.
+
+### Class predicates
+
+```ruby
+model :Ban, table: :bans do
+  def self.banned?(ip) = exists?(ip_address: ip)
+end
+
+get "/x" do
+  Ban.banned?(request.remote_ip) ? "banned" : "ok"
+end
+```
+
+`def self.name?(value) = exists?(column: value)` is Rails' class method that asks one question of the model's table. It is a
+one-chain `exists?` (`exists?(column: value)` is `where(column: value).exists?`, as in Rails), whose parameters are the values the chain
+compares, and it is called `Model.name?(value)` in a route or a filter. It compiles to a `query` named `<model>_<name>_predicate`
+returning a bool; each parameter takes the type of the column it is compared with (`:string`, `:i64`, `:f64` or `:bool`). The name must
+end in `?`, the body is one statement, and any other class method is refused.
+
 ### Subrelations
 
 Where a `where` value may stand, another model's relation may too: the model's constant, a chain of the operations
-above (`where`, `where_not`, `where_exists`, `joins`, that model's scopes, `order`, `limit`, `offset`, `distinct`), and a `select` of exactly
+above (`where`, `where.not`, `where_exists`, `joins`, that model's scopes, `order`, `limit`, `offset`, `distinct`), and a `select` of exactly
 one value (`select(:col)` or `select(alias: expression)`) as the last step. It renders a subquery in the WHERE clause.
 
 ```ruby
 model :Room, table: :rooms do
   execute :touch_rooms_of, args: { user_id: :i64 } do
-    where(id: Message.where(creator_id: arg(:user_id)).select(:room_id)).touch
+    where(id: Message.where(creator_id: arg(:user_id)).select(:room_id)).touch_all
   end
   execute :purge_unattached, args: { ids: :string } do
-    where(id: in_ids(arg(:ids))).where_not(id: Attachment.select(:blob_id)).delete
+    where(id: in_ids(arg(:ids))).where.not(id: Attachment.select(:blob_id)).delete_all
   end
   query :older_ids, args: { id: :i64 }, returns: list(:RoomId) do
     where(lt(:created_at, Room.where(id: arg(:id)).select(:created_at))).select(:id)
@@ -534,7 +576,7 @@ model :Room, table: :rooms do
 end
 ```
 
-- `where(col: Sub)` is `col IN (SELECT ...)`, `where_not(col: Sub)` is `col NOT IN (SELECT ...)`, and
+- `where(col: Sub)` is `col IN (SELECT ...)`, `where.not(col: Sub)` is `col NOT IN (SELECT ...)`, and
   `where(lt(:col, Sub))` (`gt`, `gte`, `lte` too; not `like`) is a scalar comparison, `col < (SELECT ...)`.
 - The constant must be a declared model with a `table:`; the model's own constant is allowed (the subquery has its own
   scope for its columns, so nothing collides). `arg(:name)` in it is the statement's argument and counts as used.
@@ -542,10 +584,12 @@ end
   inside a scope, is refused; an unknown constant gets a "did you mean".
 - The selected column's type is not compared with the type of the column it is compared with.
 
-`where_exists(:association, col: value, ...)` is `EXISTS (SELECT 1 FROM target WHERE ...)` over an association of the
+Rails writes these as a subquery: `where(id: Sub.select(:fk))` is `IN`, `where.not(id: Sub.select(:fk))` is `NOT IN`. The old
+spelling `where_exists(:association, col: value, ...)` is not Rails; it still compiles, with an `N-DEPRECATED-FEATURE` notice,
+and is `EXISTS (SELECT 1 FROM target WHERE ...)` over an association of the
 model (`has_many`, `has_one`, `belongs_to`, polymorphic `as:` included); the rows are correlated by the same keys
 `joins(:association)` derives its ON clause from, and the `col: value` pairs (a value as `where` takes it) are
-conditions on the association's table. `where_not_exists` is `NOT EXISTS`. A `through:` association is refused (use the
+conditions on the association's table. `where_not_exists` is `NOT EXISTS` (deprecated the same way; unlike `NOT IN`, it still matches rows when some foreign key is NULL). A `through:` association is refused (use the
 association it goes through).
 
 ```ruby
@@ -571,7 +615,7 @@ end
 ```
 
 - The first argument is a [subrelation](#subrelations) read as it is there (another model's constant, alone or followed by
-  `where`, `where_not`, `where_exists`, `joins`, `left_joins`, that model's scopes, `order`, `limit`, `offset`, `distinct`),
+  `where`, `where.not`, `where_exists`, `joins`, `left_joins`, that model's scopes, `order`, `limit`, `offset`, `distinct`),
   but WITHOUT a final `select`: the selected values are the pairs. A `select`, an end of the chain and `last` are refused.
 - A value is read in the source model's frame: a Symbol is a column of the source table (`user_id: :id`), `col(:assoc, :column)`
   a column of a table the source joined, `expr(:name)` / `expr(:name, :assoc)` a declared `expr` on the source, and anything
@@ -605,13 +649,105 @@ end
 
 Nothing is hidden: the compiler prints the notice `N-DESTROY` at the declaration, listing the statements in order
 (see [notifications](notifications.md)), and `axum_dsl schema-check` prepares every one of them. A model with no
-`dependent:` association destroys with the single DELETE `delete` renders, so that is an ordinary statement: it may be
+`dependent:` association destroys with the single DELETE `delete_all` renders, so that is an ordinary statement: it may be
 called anywhere and prints no notice. `destroy` takes no arguments (`returning` is not supported), has no joins, and a
 `query` cannot end in it. A `through:` association takes no `dependent:`, so only `has_many`/`has_one` (plain, with
 `foreign_key:` or polymorphic `as:`) add statements.
 A block, an unknown method, a splat, a local variable or string interpolation is refused, naming the call and what is
 allowed there, and an unknown column, association, scope or `expr` gets a "did you mean". A relation is read once the
 whole file is, so a scope or `expr` may be declared below the statement that uses it.
+
+### Single table inheritance
+
+```ruby
+table :rooms do
+  field :id, :i64
+  field :type, :string
+end
+
+model :Room, table: :rooms do
+  scope :named, -> { where(name: "a") }
+end
+
+model :"Rooms::Open", inherits_from: :Room do
+  query :open_count, args: {}, returns: :i64 do named.count end
+  execute :add, args: {} do insert!(name: "a") end
+  execute :close_all, args: {} do becomes!(Rooms::Closed) end
+end
+```
+
+`inherits_from:` is a declaration the compiler expands, not class inheritance. The child takes the table of its parent (so it
+names no `table:`), and the table's `type` column holds the child's full name. Every relation of the child reads, updates and
+deletes only its own rows (`type = 'Rooms::Open'`, added after the other steps so an `or` does not widen it); the parent reads every
+type. `insert!` in a child writes its type, and giving `type:` is refused. A child answers its parent's scopes, as Rails
+subclasses do. `becomes!(Rooms::Closed)` is an `execute` end that sets the type of the rows (Rails' `becomes!`): the target is the
+parent or a child of the same parent.
+
+`row.is_a?(Rooms::Open)` (Rails' type check) is a bool for a record that selects the `type` column (`select(:id, :type)`): it compares that
+field with the model's full name. `row.is_a?(Room)` (the parent) is `true`, as every row of the table is one. It takes one model constant of
+the family; another model, a record without the `type` field ("select :type to ask is_a?") or anything else is refused. There are no
+derived `open?` or `closed?` predicates.
+
+Limits: one level (a child of a child is refused), the parent must name a table with a `type` column, and exprs of the parent
+are not inherited.
+
+### Enums
+
+Rails' `enum` in a `model`, for an `:i64` column of its table:
+
+```ruby
+model :User, table: :users do
+  enum :role, %i[member administrator bot]       # member 0, administrator 1, bot 2
+  enum :status, { active: 0, deactivated: 1 }    # the integers written out
+end
+
+query :bots, args: {}, returns: list(:UserId) do
+  where(role: :bot).select(:id)                  # WHERE role = 2
+end
+```
+
+The values are the integers of the array (from 0) or of the hash. What an enum derives, each traceable to the `enum` line
+(hover shows `enum:User.role`, the scopes and the exprs it derives):
+
+- two scopes per value, `member` (`where(role: 0)`) and `not_member` (`where.not(role: 0)`), usable wherever a scope is;
+- one bool expr per value, Rails' `administrator?`, a model expr: `select(admin: expr(:administrator?))`;
+- one string expr for the column, `role_name` (`"member"`, `"administrator"`, ...): `select(role: expr(:role_name))`; `col(:role)` and `role:` stay the integer;
+- the symbols of the enum column in `where(role: :bot)`, `where.not(role: :bot)`, `where(role: [:member, :bot])`, `insert!(role: :bot)`
+  and `update(role: :bot)` become the integers. A column that is no enum still takes only the literals it took before;
+- an argument of a query or execute that the relation compares with, or writes into, an enum column takes the enum's symbols at
+  the call site (`account_users(role: :administrator)`, a ternary of symbols too), checked against the values and lowered to
+  the integer;
+- a record field selected from an enum column (a plain `select(:role)` of the model's own table) answers `row.bot?` in a body
+  and compares with symbols (`row.role == :bot`, `!=`); an aliased or computed field does not.
+
+
+Refused: a symbol that is not a value (the message lists the values), a column that is not `:i64` or is not in the table, a value
+that would derive a scope name or an expr name (`administrator?`, `role_name`) another enum, a `scope`, an `expr`, an association or a relation operation (`count`, `first`, ...) already has,
+a value written twice, an empty enum, and two enums of one column. Values may be strings: `enum :involvement, %w[invisible nothing mentions everything].index_by(&:itself)` or `{ a: "a" }`, on a
+`:string` column (an integer enum keeps an `:i64` column; mixing is refused). A string value lowers to a quoted SQL literal in
+scopes, predicates and `where(col: :sym)`, and no `<column>_name` is derived. `prefix: :involved_in` (or `prefix: true` for the
+column name) puts the prefix on the derived scopes and predicates: `involved_in_invisible`, `not_involved_in_invisible`,
+`involved_in_invisible?`; symbols in `where`, `insert!` and `update` stay unprefixed (Rails). Only `prefix:`, not `suffix:`.
+Left for later: the bang setters (`user.bot!`), and string values at call sites and on record fields (`row.involved_in_mentions?`).
+
+
+### Secure passwords
+
+`has_secure_password` (or `has_secure_password :pin`; the attribute defaults to `password`) inside a `model` is Rails' bcrypt password. The
+model's table keeps the hash in the string column `<attribute>_digest` (`password_digest`), and the compiler refuses a table without it.
+`insert!` and `update` of the model take `password: arg(:password)`, a `:string` arg that is hashed (bcrypt, cost 12, as `Bcrypt.hash`)
+into the digest column before it is bound; inside a `transaction` the digest is made on the writer thread. That arg may not be used
+anywhere else in the statement. Like Rails, the model validates the password: a blank one fails the write with
+`ActiveRecord::RecordInvalid` (`Validation failed: Password can't be blank`, an error kind a `rescue` takes), and an `insert!` that does
+not name the password is refused at compile time. `validations: false` is Rails' own way out: a row can be made without a password and a
+blank one is stored as an empty digest, which never verifies. Not built: `password_confirmation` and the 72-byte check, and Rails'
+`authenticate` (the instance method; a row is found by a query first).
+
+`has_secure_password lookup: :by_email` is the stopgap for Rails' `User.authenticate_by(email_address:, password:)`. `:by_email` names a
+`query` of the model that returns `User?` and a record with the `<attribute>_digest` field. A route body then calls
+`authenticate_user_by(email_address: e, password: p)` (`authenticate_<model>_by`; the keywords are the query's args plus the attribute):
+it runs the query and exactly one bcrypt verify, against a dummy digest when no row is found, so the time does not tell whether the
+row exists. It answers the row (`User?`) or nil. It is refused inside a `transaction` and a law, and a wrong or missing keyword is refused.
 
 ### Attachments
 
@@ -640,7 +776,7 @@ It derives, as if written (each carries where it came from, `has_one_attached :a
 
 - `has_one :avatar_attachment, -> { where(name: "avatar") }, as: :record` and `has_one :avatar_blob, through: :avatar_attachment`,
   which `joins`, `left_joins` and `where_exists` take (a `through:` is refused by `where_exists`, as always).
-- `attached(:avatar)`, a `:bool` value for `select` and a condition for `where` / `where_not`: `EXISTS (SELECT 1 FROM
+- `attached(:avatar)`, a `:bool` value for `select` and a condition for `where` / `where.not`: `EXISTS (SELECT 1 FROM
   active_storage_attachments WHERE record_type = 'User' AND record_id = users.id AND name = 'avatar')`. It names an attachment
   of the statement's own model; an unknown name gets a "did you mean".
 - Four statements, `insert_user_avatar_blob`, `detach_user_avatar`, `attach_user_avatar` and (when the table has `updated_at`)
@@ -648,13 +784,68 @@ It derives, as if written (each carries where it came from, `has_one_attached :a
   name is refused. `attach(:avatar, owner_id, stored)` is the one call that runs them: the blob row, the old attachment removed
   (one attachment, so a new file replaces the old), the attachment row and the owner touched, in that order, as one unit, so it
   is called inside a `transaction`. `fresh: true` is for an owner created in the same transaction: no old attachment to remove
-  and no touch.
+  and no touch. `replace: :purge` (`attach(:logo, account_id, stored, replace: :purge)`) purges the old attachment, its variants and
+  its blob, instead of only detaching it (the purge statements below run first, without the touch, then the blob row, the attachment row
+  and the touch); a plain `attach` keeps the old blob row, as Rails does until its purge job runs.
+- Up to seven more statements for `purge(:avatar, owner_id)`, run in this order inside a `transaction`: the owner touched; the blob
+  ids read (`purge_user_avatar_variant_blob_ids` and `purge_user_avatar_blob_ids`, queries answering a comma-separated string; the
+  variant ones only when a model owns `active_storage_variant_records`); `purge_user_avatar_variant_images` and
+  `purge_user_avatar_variants` (the `ActiveStorage::VariantRecord` image attachments and the variant records of the owner's blob);
+  `purge_user_avatar_variant_blobs` (by the ids read); `detach_user_avatar`; and last `purge_user_avatar_blob` (by the ids read).
+  Children go before parents because SQLite enforces the foreign keys of the Active Storage tables, and the ids are read first
+  because the rows that name them go before them. The files stay on disk. With no attachment `purge` still touches the owner;
+  guard it with `attached(:avatar)`.
 
 `stored` is `upload&.store_file(setting(:storage))` of an `:upload` field: `store` and the file as a typed `StoredFile` (`key`,
 `filename`, `content_type`, `size`, `checksum`, `metadata`); `store` itself still answers the key alone. The compiler prints the
 notice `N-ATTACHED` at the declaration, listing the statements and their SQL in order, and `schema-check` prepares every one.
 Two models may not declare the same attachment name, since `attach(:avatar, ...)` names the attachment alone. Not there yet:
-`purge`, variants, `has_many_attached`, and `attach` on a loaded record.
+variants, `has_many_attached`, and `attach` on a loaded record.
+
+### Callbacks
+
+Rails' `after_create` and `after_create_commit` (and `after_update_commit`, `after_destroy_commit`, `after_save_commit`), inside a `model`, one statement name per call:
+
+```ruby
+model :Message, table: :messages do
+  after_create :index_message
+  after_create_commit :receive_message
+
+  query :create_message, args: { room_id: :i64, creator_id: :i64 }, returns: :i64 do
+    insert!(room_id: arg(:room_id), creator_id: arg(:creator_id), returning: :id)
+  end
+  execute :index_message, args: { message_id: :i64, body: :string }, sql: "..."
+  execute :receive_message, args: { room_id: :i64, creator_id: :i64 }, sql: "..."
+end
+
+transaction do
+  id = create_message(room_id: room_id, creator_id: creator_id, body: indexed)
+  id
+end
+```
+
+Every `insert!`/`insert` relation of the model is followed by the callbacks, in declaration order, at the END of the
+`transaction` block that calls it (before its final expression), so the statements run in the order the block holds them
+with the callbacks last. Everything is one SQLite transaction, so `after_create` and `after_create_commit` expand identically.
+Each argument of a callback is bound by name, at compile time: (1) an argument of the insert of the same name (the same
+type); (2) `id` or `<model>_id`, the id the insert returns (`returning: :id`, `:i64`), so its call is assigned to a local;
+(3) otherwise a keyword on the call, `create_message(..., body: indexed)`. A name that fits (1) and (2) is refused. The
+call must be a top-level statement of a `transaction` block that does not end in it. The notice `N-CALLBACKS` at the insert
+lists the callbacks, their SQL and the binding of each argument.
+
+`after_update_commit`, `after_destroy_commit` and `after_save_commit` (the insert and the update) follow the same way: the callbacks run at the end of the
+`transaction` that calls the statement, after every relation of the model that ends in `update` (or `destroy`). Like Rails, `update_all`,
+`touch_all`, `delete_all` and `becomes!` run no callbacks. An argument of the callback binds to the argument of the statement of the same name (the same
+type), so `id` is the `id` the `update` takes; a callback argument named `id` or `<model>_id` the statement does not take is refused. The callback runs
+once per call of the statement, also when no row matched (Rails runs it per loaded record). `before_create` is below; `after_update`, `after_destroy`,
+`after_save` and the other `before_*` are not there yet.
+
+`before_create { self.token ||= Random.uuid }` (or `before_create -> { self.token = "x" }`) fills a column of the model's every `insert!` and `insert`
+relation, at compile time, in the statement's VALUES: `||=` when the call does not list the column, `=` always (an explicit value is replaced, as in
+Rails). A block may hold several such statements. The value is a literal, `Time.now` (the stamp SQL `created_at` gets), `Random.uuid` (a version 4
+UUID, written in SQLite) or `expr(:name)` of the model; the column must exist and take that type. Anything else (a method of the model such as
+Rails' `generate_join_code`, `+=`, `before_create :name`) is refused: declare an `expr` for it, or write the block. A child model with
+`inherits_from:` fills its parent's too. `insert_from` does not run it yet.
 ## What is not there
 
 - **Other databases.**

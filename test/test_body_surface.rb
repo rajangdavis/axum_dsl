@@ -38,6 +38,12 @@ class TestBodySurface < Minitest::Test
     end
   end
 
+  def test_axum_body_compiles_on_r2r_core_body_and_surface
+    assert_operator AxumDsl::WebBody, :<, R2rCore::Body
+    assert_instance_of R2rCore::BodySurface, AxumDsl::BODY_SURFACE
+    assert_predicate AxumDsl::BODY_SURFACE, :frozen?
+  end
+
   def test_the_compiler_list_and_the_rbi_table_name_the_same_calls
     assert_equal BODY::BODY_CALLS.map(&:to_s).sort, BODY_SURFACE.keys.map(&:to_s).sort,
                  "Body::BODY_CALLS and BODY_SURFACE in bin/gen_rbi have drifted apart"
@@ -71,7 +77,7 @@ class TestBodySurface < Minitest::Test
   def test_redirect_is_a_302_by_default
     main = compile(<<~RB)
       get "/x" do
-        redirect("/session/new")
+        redirect_to("/session/new")
       end
     RB
     assert_includes main,
@@ -89,7 +95,7 @@ class TestBodySurface < Minitest::Test
   def test_redirect_takes_a_redirect_status
     main = compile(<<~RB)
       get "/x" do
-        redirect("/x", status: 303)
+        redirect_to("/x", status: 303)
       end
     RB
     assert_includes main, "::axum::http::StatusCode::from_u16(303).unwrap()"
@@ -103,7 +109,7 @@ class TestBodySurface < Minitest::Test
   def test_redirect_may_interpolate_url_encode
     main = compile(<<~RB)
       get "/x" do
-        redirect("/session/new?email_address=\#{url_encode("david@example.com")}")
+        redirect_to("/session/new?email_address=\#{url_encode("david@example.com")}")
       end
     RB
     assert_includes main, "fn axum_dsl_url_encode(", "url_encode's runtime is emitted for the path"
@@ -116,7 +122,7 @@ class TestBodySurface < Minitest::Test
     main = compile(<<~RB, views: { "views/session_new.html" => "<h1>{{ title }}</h1>\n" })
       get "/session/new" do
         return render(:session_new, status: 401, locals: { title: "Sign in" }) if false
-        redirect("/")
+        redirect_to("/")
       end
     RB
     assert_includes main, "(::axum::http::StatusCode::from_u16(401).unwrap(), ::axum::response::Html("
@@ -162,7 +168,7 @@ class TestBodySurface < Minitest::Test
       get "/logout" do
         find_session(token: "t")
         end_session(token: "t")
-        redirect("/session/new")
+        redirect_to("/session/new")
       end
     RB
     assert_includes main, "query_find_session(\"t\".to_string()).await?;", "the query runs as a statement"
@@ -180,16 +186,16 @@ class TestBodySurface < Minitest::Test
       end
 
       get "/rooms/:id", params: :Rooms do
-        redirect("/rooms/\#{params[:id]}")
+        redirect_to("/rooms/\#{params[:id]}")
       end
 
       get "/rooms_local/:id", params: :Rooms do
         room_id = params[:id]
-        redirect("/rooms/\#{room_id}")
+        redirect_to("/rooms/\#{room_id}")
       end
 
       get "/literal" do
-        redirect("/session/new")
+        redirect_to("/session/new")
       end
     RB
     base = 'format!("{}{}", axum_dsl_request_base_url(&__headers), '

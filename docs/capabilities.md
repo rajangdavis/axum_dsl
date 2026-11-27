@@ -1,6 +1,6 @@
 # Capabilities
 
-_Design note: nothing in this file is implemented yet. It describes the layer above `before`, `current`,
+_Design note: the capability layer in this file is not implemented yet; the pieces it builds on are, and say so where they appear. It describes the layer above `before`, `current`,
 `view_local`, `page_locals` and `layout_locals`. See also: [Controllers](controllers.md), [Views](views.md),
 [The DSL](dsl.md)._
 
@@ -8,7 +8,7 @@ _Design note: nothing in this file is implemented yet. It describes the layer ab
 
 A controller in `campfire_axum_dsl` currently does three jobs at once:
 
-1. **Policy** — who may reach it: `before :authenticate`, `before :ensure_can_administer`, the banned-IP
+1. **Policy** — who may reach it: `before_action :authenticate`, `before_action :ensure_can_administer`, the banned-IP
    filter, the session rate limit.
 2. **Context** — what the chrome needs: `layout_locals` blocks repeated in eleven controllers, `body_flags`
    calls in twenty actions, `take_flash`, and fifteen `pwa_*` page locals in one controller.
@@ -36,8 +36,8 @@ middleware: each capability owns the domain record and the policy for it.
 | **Policy** | ordered `before` filters, `skip:` | `authenticate`, `reject_banned_ip`, `ensure_can_administer`, `rate_limited?` | `:identity`, `:ban`, `:admin`, `:rate_limit` |
 | **Context** | `current` records + local blocks | `current :user`, `body_flags` ×20, `layout_locals` ×11, `pwa_*` | `:identity`, `:chrome`, `:flash`, `:pwa` |
 | **Binding** | `before … provides:` | `set_room`, `room_for_user` | `:room`, `:membership`, `:resource` |
-| **Response** | helpers the capability extends | `redirect(…, notice:)`, `etag`, `cache:` | `:flash`, `:cache` |
-| Representation | partials/streams with typed args | `render_string(:message_broadcast, locals: {…})` | `:broadcast`, `:json` |
+| **Response** | helpers the capability extends | `redirect_to(…, notice:)`, `etag`, `cache:` | `:flash`, `:cache` |
+| Representation | partials/streams with typed args | `render_to_string(:message_broadcast, locals: {…})` | `:broadcast`, `:json` |
 | Domain | models, queries, transactions | `room_page`, `body_flags`, `create_message` | — (stays) |
 
 ## Two primitives
@@ -105,7 +105,7 @@ capability :identity do
   current :user, returns: :User? do
     current_user_by_session(cookie: cookie(:session_token))
   end
-  before :authenticate, skip: :public, redirect: "/session/new"
+  before_action :authenticate, skip: :public, redirect: "/session/new"
   layout_locals do
     signed_in = !current(:user).nil?
     user_id   = signed_in ? current(:user).id : ""
@@ -114,7 +114,7 @@ capability :identity do
 end
 
 capability :admin, after: :identity do
-  before :ensure_can_administer
+  before_action :ensure_can_administer
 end
 
 capability :flash, after: :identity do
@@ -189,7 +189,7 @@ campfire_axum_dsl/
 | `app/controllers/concerns` + `config/initializers` | `app/capabilities` |
 | model method / form object / service object | `app/commands` |
 | `app/jobs` | `later do … end` inside an `after_commit` effect |
-| `config/routes.rb` | `config/routes.axum.rb` |
+| `config/routes.rbst` | `config/routes.axum.rb` |
 | `db/migrate` | `db/migrate` |
 | `test` | `test/laws`, `test/parity` |
 | `public/`, `app/assets`, `app/javascript` | `static/`, `pwa/` |
@@ -223,7 +223,7 @@ command :publish_message, args: { room_id: :i64, creator_id: :i64, body: :string
     create_message_body(message_id: id, body: body)
     # … the blob, FTS row, room touch, receive
     after_commit do
-      broadcast_message(id)                 # render_string + broadcast_turbo
+      broadcast_message(id)                 # render_to_string + broadcast_turbo
       later { deliver_pushes(id) }          # after the answer, as today
     end
     id
@@ -383,14 +383,14 @@ against the pre-capability baseline. Waves 1 and 2 do not change the emitted cod
 3. **`render from:` for Rooms.** Make `RoomPage` carry the view's fields (`body_class`, `direct`, `noun`, `kind`,
    `plural`, `has_logo`, `updated_ms`, `user_title`, `user_version`, `can_administer`, `title`, `room_id`,
    `room_name`), then `render :room_show, from: page, messages: messages`. Do the same for the three
-   `render_string(:message_broadcast, …)` call sites. Add the refusal laws (missing field, extra field, ambiguous
+   `render_to_string(:message_broadcast, …)` call sites. Add the refusal laws (missing field, extra field, ambiguous
    local, wrong type); no runtime law changes, because the emitted code is unchanged.
 4. **Ordered policy.** Declare `:rate_limit, after: :ban` and `:admin, after: :identity`; remove the ordering
    comment from `campfire.axum.rb` and the `rate_limited?` call from the session action. Add the GAPS #19 law:
    after the limit is spent, a banned `POST /session` still answers the ban filter's `text/html` 429. It passes
    today; the law is there so a later `after:` edit cannot regress it.
 5. **`:pwa` and `:room`.** `:pwa` hoists the fifteen flags out of `rooms.axum.rb` and `profiles.axum.rb`; add
-   `pwa.axum.rb` (the UA table and the incompatible-browser gate). `:room` replaces `before :set_room` /
+   `pwa.axum.rb` (the UA table and the incompatible-browser gate). `:room` replaces `before_action :set_room` /
    `room_for_user` with a finder and a miss policy, so the permalink's plain redirect and the room page's
    `alert: :room_not_found` are two options of one capability; add `rooms.axum.rb` (member and non-member, both
    miss policies, the permalink's flash behavior).

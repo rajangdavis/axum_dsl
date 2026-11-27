@@ -2,7 +2,7 @@
 
 # The typed console (docs/console.md): the line checker and the REPL against a stand-in binary that speaks the wire
 # protocol, the Rust the compiler emits for `--console`, and (when cargo and the sqlite3 command are there) the real
-# thing end to end on examples/notes.axum.rb. The end-to-end cases build a crate, so they are skipped without cargo.
+# thing end to end on examples/notes/config/application.rbst. The end-to-end cases build a crate, so they are skipped without cargo.
 #
 #   ruby -Ilib test/test_console.rb
 require "minitest/autorun"
@@ -15,7 +15,7 @@ require "axum_dsl"
 
 class TestConsole < Minitest::Test
   EXE = File.expand_path("../exe/axum_dsl", __dir__)
-  NOTES = File.expand_path("../examples/notes.axum.rb", __dir__)
+  NOTES = File.expand_path("../examples/notes/config/application.rbst", __dir__)
 
   def ir = (@ir ||= AxumDsl.read(NOTES))
 

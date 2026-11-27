@@ -66,6 +66,21 @@ The crate `axum_dsl build` writes is a plain cargo project; `cargo build --relea
   The crate depends on `tracing` and `tracing-subscriber` (with `env-filter`, and `json` for
   `:json`) only when the file says `use_layer :trace` or `set :log`; a service with neither has no
   subscriber and no such dependency.
+- **Profiling.** `set :profile, true` (or `AXUM_DSL_PROFILE=1` in the environment of the compiler, which builds the same
+  file as if it said so and moves no line of it) makes the service write a span per phase of every request, as one
+  JSON line when the span closes (`time.busy` and `time.idle` add up to the span's length), to stdout. It is a different
+  switch from `set :log`: with only `:profile` the subscriber shows nothing but these spans (target `profile`; `RUST_LOG`
+  overrides). The tree of a request: `request` (method, path, status; the time it has that no child accounts for is
+  the middleware, the filters and the extractors) > `route` (the DSL route, `route = "GET /rooms/{id}"`, and `at =
+  "controllers/rooms.axum.rb:42"`) > `db.query` (`stmt` is the DSL query name; the hand-off to a reader thread or the
+  writer) > `db.wait` (`kind`: the time queued for a connection) and `sql` (`stmt`, `rows`: prepare, run and read the
+  rows); `db.tx` (a `transaction`, with its own `db.wait` and one `sql` per statement it runs); `view` (`template`,
+  `layout`, `bytes`) and `view.partial` (`template`, `bytes`; one per inlined partial, so a loop gives one per row);
+  `cable.broadcast` (`stream`, `bytes`, `targets`). A build without the setting emits exactly the Rust it did before,
+  and a response is the same bytes either way. `ruby ../axum_dsl/bin/profile_summary.rb LOG...` turns the lines into
+  a table per route (count per request, p50 and p95 per phase, share of the request); campfire_axum_dsl's
+  `make profile` runs the benchmark routes through it. Each span costs a few microseconds and a line of output, so it
+  is for finding where the time goes, not for production; `make bench-local` is where to see what turning it on costs.
 - **Behind a proxy.** The peer a service sees is the proxy. `use_layer :trace, forwarded: true` makes the
   request log name the first `X-Forwarded-For` entry instead, falling back to the peer. Only turn it on
   behind a proxy that sets or overwrites the header; a caller can otherwise write any address.
@@ -77,7 +92,7 @@ The crate `axum_dsl build` writes is a plain cargo project; `cargo build --relea
   checks it, not the compiler: it provides `pub async fn bind(addr: (&str, u16)) -> std::io::Result<Self>`
   and implements `axum::serve::Listener` with `type Addr = std::net::SocketAddr` (the generated service
   reads the peer's address from it, through `ConnectInfo<SocketAddr>`). Bring the TLS crates in with
-  `rust_crate`. `examples/tls.axum.rb` and `examples/rust/tls_listener.rs` do it with `tokio-rustls`, read
+  `rust_crate`. `examples/tls/config/application.rbst` and `examples/tls/rust/tls_listener.rs` do it with `tokio-rustls`, read
   the certificate and key paths from `TLS_CERT` and `TLS_KEY`, and serve only TLS: a plain `http://`
   request to the port gets no HTTP answer. A file that names a listener but no `rust_file` for it is
   refused.

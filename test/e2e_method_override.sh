@@ -1,16 +1,16 @@
 #!/bin/sh
-# L5 end to end for the service the DSL generates from examples/method_override.axum.rb: a POST whose `_method`
+# L5 end to end for the service the DSL generates from examples/method_override/config/application.rbst: a POST whose `_method`
 # form field (or X-HTTP-Method-Override header) names PATCH or DELETE reaches the `patch` or `delete` route,
 # an unknown override stays a POST, a GET is never rewritten, the route still reads the form body, and a route's
 # `request_method` is the rewritten method.
 # Exit zero only when every check passed. Needs curl.
 # usage: sh test/e2e_method_override.sh [CRATE_DIR]      (default /tmp/axum_dsl_method_override-out)
-# Build the crate first:  ruby exe/axum_dsl build examples/method_override.axum.rb -o /tmp/axum_dsl_method_override-out
+# Build the crate first:  ruby exe/axum_dsl build examples/method_override/config/application.rbst -o /tmp/axum_dsl_method_override-out
 set -eu
 
 dir=${1:-/tmp/axum_dsl_method_override-out}
 host=127.0.0.1
-port=8101        # examples/method_override.axum.rb: `set :port, 8101`
+port=8101        # examples/method_override/config/application.rbst: `set :port, 8101`
 name=method_override
 base="http://$host:$port"
 

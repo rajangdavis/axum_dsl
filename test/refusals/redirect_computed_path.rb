@@ -7,5 +7,5 @@ params :P do
 end
 
 get "/x", params: :P do
-  redirect(params[:next_path])
+  redirect_to(params[:next_path])
 end

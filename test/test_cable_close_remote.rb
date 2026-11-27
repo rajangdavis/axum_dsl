@@ -51,7 +51,7 @@ class TestCableCloseRemote < Minitest::Test
     rust = compile(<<~RB + CABLE, head: RECORD_HEAD)
       post "/out" do
         user = current(:user)
-        return halt(401, "") if user.nil?
+        return render plain: "", status: :unauthorized if user.nil?
         close_remote_connections(user.id)
         "closed"
       end

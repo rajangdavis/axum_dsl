@@ -4,5 +4,5 @@ set :port, 8080
 
 get "/x" do
   status(302)
-  redirect("/x", status: 303)
+  redirect_to("/x", status: 303)
 end

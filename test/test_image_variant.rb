@@ -26,7 +26,7 @@ class TestImageVariant < Minitest::Test
 
   OK = <<~RB.freeze
     variant = image_variant("/tmp/in.png", "in.png", 512, 512)
-      return halt(422, "") if variant.nil?
+      return render plain: "", status: :unprocessable_entity if variant.nil?
       text("\#{variant.size} \#{variant.checksum} \#{variant.metadata} \#{variant.store("/tmp/store")}")
   RB
 

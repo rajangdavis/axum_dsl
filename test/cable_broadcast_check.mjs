@@ -1,4 +1,4 @@
-// The Action Cable broadcasts of examples/cable.axum.rb, driven over real WebSockets with node alone: two clients
+// The Action Cable broadcasts of examples/cable/config/application.rbst, driven over real WebSockets with node alone: two clients
 // (alice and bob) subscribe, and a broadcast from a route, from a channel's `perform` and from its lifecycle
 // callbacks must reach exactly the subscribers on that broadcasting name, as the exact frame Rails writes:
 //

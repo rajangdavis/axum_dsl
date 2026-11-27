@@ -39,10 +39,11 @@ module AxumDsl
   # rust_file that the emitted main binds in place of tokio's TcpListener (the TLS hook), and
   # `set :log, :text` or `:json` picks the format of the log subscriber (see Emit#log_format), and
   # `set :rust, :none` refuses every declaration that injects Rust of the file's own (docs/sessions.md), and
-  # `set :trust_forwarded_for, true` makes request_ip trust X-Forwarded-For without the trace layer (docs/sessions.md).
+  # `set :trust_forwarded_for, true` makes request_ip trust X-Forwarded-For without the trace layer (docs/sessions.md), and
+  # `set :profile, true` makes the service emit a span per phase of every request (docs/cli.md, Profiling).
   SETTINGS = { port: :uint, bind: :str, name: :str, version: :str, public_folder: :str,
                views: :str, locales: :str, layout: :setting, turbo_frame_layout: :setting, listener: :str, log: :setting, rust: :setting,
-               trust_forwarded_for: :bool, merge_query_params: :bool }.freeze
+               trust_forwarded_for: :bool, merge_query_params: :bool, profile: :bool }.freeze
 
   SNAKE  = /\A[a-z][a-z0-9_]*\z/
   CAMEL  = /\A[A-Z][A-Za-z0-9]*\z/
@@ -68,13 +69,22 @@ module AxumDsl
     block: :body, optional_block: true
   }.freeze
 
+  # A route inside the `collection do ... end` or `member do ... end` of a `resources` block, as Rails spells it:
+  # `delete :clear` is `DELETE /searches/clear` in a collection and `DELETE /searches/:id/clear` in a member. The name is the
+  # path segment and, unless `action:` says otherwise, the controller def; the controller is the resource's.
+  RESOURCE_ROUTE_DECL = {
+    in: %i[collection member], names: [:name], pos: [:snake],
+    kw: { params: [:camel, false], description: [:str, false], skip: [:snakes, false], cache: [[:private], false], action: [:snake, false] },
+    block: nil
+  }.freeze
+
   # A model association (`has_many :messages, dependent: :destroy`): the keywords are Rails', and a name with none
   # of `table:`/`model:` is read from the association's name at the end of the read (Db::Models). `as:` names a polymorphic
   # child (`<as>_type` and `<as>_id` columns); `through:` names another association of the same model.
   ASSOCIATION = {
     in: :model, names: [:name], pos: [:snake],
     kw: { through: [:snake, false], dependent: [%i[destroy delete_all], false], table: [:snake, false], model: [:model_name, false],
-          foreign_key: [:column, false], as: [:snake, false] },
+          foreign_key: [:column, false], as: [:snake, false], default: [:lambda, false] },
     block: nil
   }.freeze
 
@@ -130,6 +140,9 @@ module AxumDsl
       kw: { version: [:str, true] },
       block: nil
     },
+    # The file that is built, as one block: `application "campfire", version: "0.1.0" do ... end` names the crate as
+    # `server` does, and its block holds what a file holds. It is the file's one top-level call.
+    application: { in: :top, names: [:name], pos: [:str], kw: { version: [:str, true] }, block: :decls },
     # Sinatra's `set :name, value`. `port` and `bind` configure the listener; `name` and `version` are the
     # crate's own metadata.
     set: { in: :top, names: %i[name value], pos: [SETTINGS.keys, :setting], kw: {}, block: nil },
@@ -183,7 +196,7 @@ module AxumDsl
             pattern: [:str, false], enum: [:strs, false], format: [FORMATS, false],
             min_items: [:uint, false], max_items: [:uint, false],
             in: [[:path, :query, :body, :form], false], name: [:str, false],
-            from: [:snake, false] }, # a record's list field: the query that fills it (docs/database.md)
+            from: [:snake, false], only_if: [:snake, false] }, # a record's list field: the query that fills it and optional bool column guard (docs/database.md)
       block: nil
     }, {
       # A table column is named as the database names it, so `:type` and the other Rust keywords are fine (:column);
@@ -215,25 +228,43 @@ module AxumDsl
                        refresh_cookies: [:strs, false], session_cookie: [:str, false], cache_mb: [:uint, false] }, block: nil },
     # A RESTful resource: the seven actions, filtered by only:/except:, at "/<name>". Member routes capture :id, so
     # their `:id` is the primary key of the resource's model (the one with `table: :<name>`, or `model:`); the controller names
-    # its actions as defs (RB2). `params:` and `description:` take one value for every action or a hash by action. No nesting yet.
-    resources: { in: :top, names: [:name], pos: [:snake],
+    # its actions as defs (RB2). `params:`, `description:` and `cache:` take one value for every action or a hash by action.
+    # Extra routes go in `collection do ... end` (no :id) or `member do ... end` (the :id) inside its block.
+    # A block may also nest `resources`/`resource`: `resources :rooms do resources :messages end` is /rooms/:room_id/messages/:id, its
+    # helpers `room_messages_path`; `only: []` routes nothing of its own (a parent that only holds children). `skip:` takes a list or a
+    # hash by action, and `actions:` names the def of an action whose def is not named for it (`actions: { create: :test_notification }`).
+    resources: { in: %i[top resources], names: [:name], pos: [:snake],
                  kw: { only: [:snakes, false], except: [:snakes, false], controller: [:str, false], params: [:camel_or_actions, false],
-                       description: [:str_or_actions, false], cache: [[:private], false], model: [:model_name, false] },
-                 block: :body, optional_block: true },
-    # A path prefix for the routes in its block: `scope path: "rooms/opens" do ... end`. No module/controller scope yet.
+                       description: [:str_or_actions, false], cache: [:private_or_actions, false], skip: [:snakes_or_actions, false],
+                       model: [:model_name, false], actions: [:actions, false] },
+                 block: :decls, optional_block: true },
+    # A singular resource, Rails' `resource :account`: no :id and no index, at "/<name>"; the controller is the plural of the name.
+    resource: { in: %i[top resources], names: [:name], pos: [:snake],
+                kw: { only: [:snakes, false], except: [:snakes, false], controller: [:str, false], params: [:camel_or_actions, false],
+                      description: [:str_or_actions, false], cache: [:private_or_actions, false], skip: [:snakes_or_actions, false],
+                      actions: [:actions, false] },
+                block: nil },
+    # The extra routes of a `resources` block, on the collection ("/searches/clear") or on one member ("/searches/:id/clear").
+    collection: { in: :resources, names: [], pos: [], kw: {}, block: :decls },
+    member: { in: :resources, names: [], pos: [], kw: {}, block: :decls },
+    # A path prefix for the routes in its block: `scope path: "rooms/opens" do ... end`. `as:` is Rails' name prefix for the path
+    # helpers (`scope path: "account", as: :account` names `account_bots_path`). `module: "accounts"` puts the block's controllers in a module
+    # (`resources :bots` is Accounts::Bots); `path:` may be left out when `module:` is given.
     # In a `model` it is a named relation, `scope :directs, -> { where(type: "Rooms::Direct") }`, kept for the queries to come.
     scope: [
-      { in: :top, names: [], pos: [], kw: { path: [:str, true] }, block: :body },
+      { in: :top, names: [], pos: [], kw: { path: [:str, false], as: [:snake, false], module: [:str, false] }, block: :body },
       # (the name is a :column: `where` is a Rust keyword, and a scope called that is refused for hiding the operation)
       { in: :model, names: %i[name body], pos: %i[column lambda], kw: {}, block: nil }
     ],
-    get: ROUTE_DECL,
-    post: ROUTE_DECL,
-    put: ROUTE_DECL,
-    patch: ROUTE_DECL,
-    delete: ROUTE_DECL,
-    options: ROUTE_DECL,
-    head: ROUTE_DECL,
+    # `namespace :rooms do ... end` is `scope path: "rooms", as: :rooms, module: "rooms" do ... end`, as in Rails.
+    namespace: { in: :top, names: [:name], pos: [:snake], kw: {}, block: :body },
+    get: [ROUTE_DECL, RESOURCE_ROUTE_DECL],
+    post: [ROUTE_DECL, RESOURCE_ROUTE_DECL],
+    put: [ROUTE_DECL, RESOURCE_ROUTE_DECL],
+    patch: [ROUTE_DECL, RESOURCE_ROUTE_DECL],
+    delete: [ROUTE_DECL, RESOURCE_ROUTE_DECL],
+    options: [ROUTE_DECL, RESOURCE_ROUTE_DECL],
+    head: [ROUTE_DECL, RESOURCE_ROUTE_DECL],
     # An HTTP request filter: it runs for every route, in the emitter's layer order, for what they all
     # share (a content type, a guard). `before :authenticate do ... end` names it, so a route can say
     # `skip: [:authenticate]`; the name is optional (`before do ... end` is the anonymous filter), and a
@@ -241,44 +272,80 @@ module AxumDsl
     # Inside a `controller`, `before :name, only: [...]` (no block) names one of its defs, run first in each of its
     # routes, as Rails' before_action. It guards (answers or passes on); `provides: :room` names the value the
     # route (and later filters) read from it, as Rails' `before_action :set_room` sets `@room`.
-    before: { in: %i[top controller], names: [:name], pos: [:snake], optional_pos: 1,
-              kw: { only: [:snakes, false], except: [:snakes, false], provides: [:snake, false] },
-              block: :body, optional_block: true },
+    before_action: { in: %i[top controller concern], names: [:name], pos: [:snake], optional_pos: 1,
+                     kw: { only: [:snakes, false], except: [:snakes, false], provides: [:snake, false],
+                           if: [:condition, false], unless: [:condition, false] },
+                     block: :body, optional_block: true },
+    # Inside a `controller`, `skip_before_action :name, only: [...], except: [...]` is Rails' own: it steps a base filter
+    # (one `application_controller do` declares) aside for that controller's routes, all of them or those `only:`/`except:` name.
+    skip_before_action: { in: %i[controller], names: [:name], pos: [:snake],
+                          kw: { only: [:snakes, false], except: [:snakes, false] } },
+    # Rails' `rescue_from`: the response a controller (or a concern, for every controller) answers a failure of one kind with,
+    # `rescue_from ActiveSupport::MessageVerifier::InvalidSignature, with: :not_found_page` naming one of its defs, or
+    # `rescue_from(ActiveRecord::RecordNotFound) { head(404) }`. The handler is a response body; it applies to the actions that can raise the kind.
+    rescue_from: { in: %i[controller concern], names: [:error_class], pos: [:errclass], kw: { with: [:snake, false] }, block: :body, optional_block: true },
     # A controller groups routes the way a Rails controller does: its `before :name` filters and its `def`s (private
     # methods, expanded inline where they are called) are its own. `action:` names a route for `only:`/`except:`.
     # The name may be left out when the file is under controllers/: `controllers/accounts/bots.axum.rb` is
     # "Accounts::Bots", as Rails names a controller after its file. It holds routes, filters, params, defs, helpers
     # and laws, never SQL: a `record`, `query` or `execute` belongs in a `model`.
     controller: { in: :top, names: [:name], pos: [:str], optional_pos: 1, kw: {}, block: :decls },
+    # The one top-level call of app/controllers/application_controller.rbst in a tree: the filters every controller shares, `include`,
+    # `before`, `use_layer`, `not_found` and `error`, declared as if written at the top level, in the order written
+    # (docs/controllers.md, "application_controller"). A tree's `use_layer` has its Rails home in config/application.rbst and comes first.
+    application_controller: { in: :top, names: [], pos: [], kw: {}, block: :decls },
     # A model groups the records, the SQL and the model methods (`def`s, shared by every route) of one Rails model:
     # `models/room.axum.rb` holds `model do ... end`, named "Room" after its file. It never answers a request: a route,
     # a filter or a controller belongs in a `controller` (docs/controllers.md, "Models"). It is named "Room" (`model :Room`
     # or `model "Room"`), `table:` names the declared table it owns, and its associations and scopes are the calls
     # below that are `in: :model` (docs/database.md, "Models").
-    model: { in: :top, names: [:name], pos: [:model_name], optional_pos: 1, kw: { table: [:snake, false] }, block: :decls },
+    model: { in: :top, names: [:name], pos: [:model_name], optional_pos: 1, kw: { table: [:snake, false], inherits_from: [:model_name, false] }, block: :decls },
     # A concern holds the exprs several models share, `concern :Timestamps do expr ... end` (models/concerns/timestamps.axum.rb, named after
-    # the Rails concern); a model brings them in with `include :Timestamps` (docs/database.md, "Models").
+    # the Rails concern); a model brings them in with `include :Timestamps` (docs/database.md, "Models"). A concern that holds
+    # controller declarations instead (`before`, `def`, `helper`, `layout_locals`, `not_found`, ...) is a controller concern, which the
+    # top level brings in with `include :Authentication`, as ApplicationController does (docs/controllers.md, "Concerns").
     concern: { in: :top, names: [:name], pos: [:camel], kw: {}, block: :decls },
     # `include :Timestamps` inside a `model`: the exprs of that concern are the model's (the model's table must have the columns they read).
-    include: { in: :model, names: [:name], pos: [:camel], kw: {}, block: nil },
+    # At the top level, `include :Authentication` splices a controller concern's declarations in at that line.
+    include: { in: %i[top model], names: [:name], pos: [:camel], kw: {}, block: nil },
     has_many: ASSOCIATION,
     has_one: HAS_ONE,
     belongs_to: ASSOCIATION,
     # `has_one_attached :avatar`: Active Storage's one attached file; the compiler derives the associations `avatar_attachment` and
     # `avatar_blob`, the condition `attached(:avatar)` and the statements `attach(:avatar, ...)` runs (docs/database.md, "Attachments").
     has_one_attached: { in: :model, names: [:name], pos: [:snake], kw: {}, block: nil },
+    # `enum :role, %i[member administrator bot]` / `enum :status, { active: 0, deactivated: 1 }`: Rails' enum of an :i64 column; each value derives
+    # the scopes `member` and `not_member`, and the symbols of `where(role: :bot)`, `insert!` and `update` lower to the integers (docs/database.md, "Enums").
+    # String values (`{ a: "a" }`, `%w[a b].index_by(&:itself)`, a :string column) lower to SQL strings; `prefix: :involved_in` (or true) prefixes the scopes/predicates.
+    enum: { in: :model, names: [:name, :values], pos: [:snake, :enum_values], kw: { prefix: [:enum_prefix, false] }, block: nil },
+    # `has_secure_password` / `has_secure_password :pin, validations: false`: Rails' bcrypt password. The model's table has `<attr>_digest` (:password
+    # by default); `insert!` and `update` of the model take `password: arg(:x)` (a string arg), which is hashed (bcrypt, cost 12) into the
+    # digest column before it is bound. `validations: false` (Rails' own option) lets a blank password through (docs/database.md, "Models").
+    # `lookup: :a_query` names a query of the model that finds the row by its identifying args (a `:Record?` with the digest field):
+    # it makes `authenticate_<model>_by(<those args>, password: ...)` (docs/database.md, "Secure passwords").
+    has_secure_password: { in: :model, names: [:attribute], pos: [:snake], optional_pos: 1, kw: { validations: [:bool, false], lookup: [:snake, false] }, block: nil },
+    # `after_create :index_message` / `after_create_commit :receive_message`: the statement runs after every `insert!` of the model,
+    # at the end of the `transaction` that makes the row (docs/database.md, "Callbacks"). Both run in the one SQLite transaction.
+    after_create: { in: :model, names: [:name], pos: [:snake], kw: {}, block: nil },
+    after_create_commit: { in: :model, names: [:name], pos: [:snake], kw: {}, block: nil },
+    # `before_create { self.token ||= Random.uuid }` / `before_create -> { self.token = "x" }`: the insert of the model gets these values (docs/database.md, "Callbacks").
+    before_create: { in: :model, names: [:body], pos: [:callback_body], optional_pos: 1, kw: {}, block: :body, optional_block: true },
+    # `after_update_commit` follows every `update`, `after_destroy_commit` every `destroy`, `after_save_commit` both the insert and the update.
+    after_update_commit: { in: :model, names: [:name], pos: [:snake], kw: {}, block: nil },
+    after_destroy_commit: { in: :model, names: [:name], pos: [:snake], kw: {}, block: nil },
+    after_save_commit: { in: :model, names: [:name], pos: [:snake], kw: {}, block: nil },
     # `private` in a controller, as in Rails: a marker for the reader of the file; every def is private already.
     private: { in: :controller, names: [], pos: [], kw: {}, block: nil },
     # What a request that matched no route answers with. `skip:` names the `before` filters such a request does not
     # run (Rails routes first, so an unknown path is a 404 before any controller filter: `skip: [:authenticate]`).
-    not_found: { in: :top, names: [], pos: [], kw: { skip: [:snakes, false] }, block: :body },
+    not_found: { in: %i[top concern], names: [], pos: [], kw: { skip: [:snakes, false] }, block: :body },
     # What a body that raised answers with.
-    error: { in: :top, names: [], pos: [], kw: {}, block: :body },
+    error: { in: %i[top concern], names: [], pos: [], kw: {}, block: :body },
     # A typed function a body may call, the rmcp_dsl form carried over: its arguments and result are
     # declared, so a call is type-checked. A `def` (top level or in a `controller`) is the untyped kind: a method
     # expanded inline where it is called, which may read the request and answer it (docs/controllers.md).
     helper: {
-      in: %i[top controller model], names: [:name], pos: [:snake],
+      in: %i[top controller model concern], names: [:name], pos: [:snake],
       kw: { args: [:htypes, true], returns: [HELPER_TYPES.keys, true], kw: [:helper_kw, false], async: [:bool, false] },
       block: :body
     },
@@ -309,7 +376,7 @@ module AxumDsl
                  kw: { tags: [:strs, true], attributes: [:strs, true], link_rel: [:bool, false], autolink_target: [:str, false],
                       attachments: [:hash, false], sounds: [:hash, false], sound_partials: [:hash, false] }, block: nil },
     # A per-request value, computed at most once on its first use: `current :user, returns: :User? do ... end`.
-    # The block is a body that may call queries, cookie(:name), request_ip, helpers and the currents above it;
+    # The block is a body that may call queries, cookie(:name), request_ip, helpers and other currents (any order);
     # a route or a filter reads it with current(:user). `returns:` is what a query's `returns:` is.
     # `required: :authenticate` says the named `before` filter stops the request unless this nil-able value
     # is there, so a route that does not skip that filter reads it at its non-nil type (docs/sessions.md).
@@ -320,22 +387,22 @@ module AxumDsl
     # A named value a view may read without a `locals:` entry: `view_local :vapid_key do setting(:vapid_public_key) end`.
     # The block is a body, lowered in the context of each route that renders a view reading the name (docs/views.md,
     # "Locals without locals:"), so it may call current(:x), setting, queries and defs; it is computed only then.
-    view_local: { in: %i[top controller], names: [:name], pos: [:snake], kw: {}, block: :body },
+    view_local: { in: %i[top controller concern], names: [:name], pos: [:snake], kw: {}, block: :body },
     # A block of named values a view may read without a `locals:` entry, declared once for a controller (or the top
     # level): `page_locals do account_css = account_custom_styles; signed_in = true end`. Each line is a `view_local`
     # with an expression instead of a block, scoped to the controller it is written in (a controller entry wins over
     # a top-level one of the same name); only the entries a render reads are computed (docs/views.md, "Locals
     # without locals:").
-    page_locals: { in: %i[top controller], names: [], pos: [], kw: {}, block: :body },
+    page_locals: { in: %i[top controller concern], names: [], pos: [], kw: {}, block: :body },
     # A block of the names the layout reads, declared once for a controller (or the service): `layout_locals do
     # account_css = account_custom_styles; signed_in = true end`. A page local the layout reads is refused (it belongs
     # here); a layout local may also feed a page, which a frame page or a page that repeats the layout needs. A
     # controller entry wins over a top-level one; only entries a render reads are computed (docs/views.md, "Layout
     # locals").
-    layout_locals: { in: %i[top controller], names: [], pos: [], kw: {}, block: :body },
+    layout_locals: { in: %i[top controller concern], names: [], pos: [], kw: {}, block: :body },
     # Rails' flash, carried on a plain cookie as a suffix on its value (docs/sessions.md, "Flash"): `flash cookie:
     # "_campfire_session", notice: { notice_saved: "✓" }, alert: { room_not_found: "Room not found" }` declares every
-    # message the service can show. `redirect(path, notice: :notice_saved)` writes `<token>.notice_saved`, and
+    # message the service can show. `redirect_to(path, notice: :notice_saved)` writes `<token>.notice_saved`, and
     # `take_flash` in the page it lands on reads it once (a Flash: on, alert, key, text) and writes the bare token back.
     flash: { in: :top, names: [], pos: [], kw: { cookie: [:str, true], notice: [:hash, false], alert: [:hash, false] }, block: nil },
     # Locales are opt-in: `default_locale :en` names the locale a request without a `locale` query parameter (or with one
@@ -364,7 +431,7 @@ module AxumDsl
     # use_dsl "dsl/x.axum.rb" splices in the declarations of a fragment file; a fragment is read at the file
     # level (the same calls a file makes), so it has no context of its own.
     use_dsl: { in: :top, names: [:path], pos: [:str], kw: {}, block: nil },
-    fragment: { in: :top, names: [], pos: [], kw: {}, block: :decls },
+    fragment: { in: :top, names: [], pos: [], kw: { dsl: [%i[web], false] }, block: :decls },
     # Tier 2 (SKETCH.md): injected Rust. rust_fn declares the signature of a function that lives in a
     # rust_item block, so bodies can call it as rust(:name, args) and be type-checked. Its result takes the
     # helper types, so `returns: :string?` is an Option<String> the body must handle as nil-able.
@@ -404,8 +471,11 @@ module AxumDsl
   # The signature `name` has in `ctx`, or nil when the call is not allowed there.
   def self.sig(name, ctx, table = SIG) = sig_variants(name, table).find { |s| Array(s[:in]).include?(ctx) }
 
-  # The call names allowed directly inside `ctx`, in table order.
-  def self.sig_names(ctx, table = SIG) = table.keys.select { |name| sig(name, ctx, table) }
+  # The current name of a call: the one `renamed_to:` points at when `name` is an old spelling, else `name` itself.
+  def self.canonical(name, table = SIG) = sig_variants(name, table).filter_map { |s| s[:renamed_to] }.first || name
+
+  # The call names allowed directly inside `ctx`, in table order (an old spelling is left out: see `renamed_to:`).
+  def self.sig_names(ctx, table = SIG) = table.keys.select { |name| (s = sig(name, ctx, table)) && !s[:renamed_to] }
 
   # Yields (name, signature) for every signature of the table, a name with several once per signature.
   def self.each_sig(table = SIG)

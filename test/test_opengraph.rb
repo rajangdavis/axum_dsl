@@ -27,7 +27,7 @@ class TestOpengraph < Minitest::Test
 
     post "/unfurl", params: :Unfurl do
       found = opengraph_unfurl(params[:url])
-      return halt(204, "") if found.nil?
+      return head :no_content if found.nil?
       text(found, content_type: "application/json; charset=utf-8")
     end
   RB

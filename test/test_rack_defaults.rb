@@ -42,19 +42,48 @@ class TestRackDefaults < Minitest::Test
     assert_includes main, 'headers.insert("x-frame-options", HeaderValue::from_static("SAMEORIGIN"));'
   end
 
+  # Rack::ETag is not in a Live response's path: the marker keeps the automatic digest off, so the answer is `no-cache`.
+  def test_a_live_response_gets_no_automatic_etag
+    main = compile_files(<<~RB)["src/main.rs"]
+      use_layer :rack_defaults, security_headers: true, etag: true
+      get "/" do
+        headers "X-Rack-Defaults" => "live"
+        text("ok")
+      end
+    RB
+    assert_includes main, "let live_marker = parts.headers.get(\"x-rack-defaults\")"
+    assert_includes main, "if !live_marker && !bytes.is_empty()"
+  end
+
+  # A `before` filter that answers the request itself can mark its page: render's `headers:` rides on that answer alone.
+  def test_a_filter_render_carries_headers
+    main = compile_files(<<~RB, extra: { "views/gate.html" => "<p>gate</p>\n" })["src/main.rs"]
+      use_layer :rack_defaults, etag: true
+      before_action :gate do
+        return render(:gate, headers: { "X-Rack-Defaults" => "live", "X-Gate" => request_path }) if user_agent == "x"
+        "continue"
+      end
+      get "/" do
+        text("ok")
+      end
+    RB
+    assert_includes main, "HeaderName::from_static(\"x-rack-defaults\")"
+    assert_includes main, "HeaderName::from_static(\"x-gate\")"
+  end
+
   def test_an_empty_204_halt_has_no_content_type
     main = compile_files(<<~RB)["src/main.rs"]
       get "/gone" do
-        return halt(204, "") if user_agent == "x"
+        return head :no_content if user_agent == "x"
         "ok"
       end
       get "/missing" do
-        return halt(404, "") if user_agent == "x"
+        return render plain: "", status: :not_found if user_agent == "x"
         "ok"
       end
     RB
-    assert_includes main, "(::axum::http::StatusCode::from_u16(204).unwrap(), ())"
-    refute_includes main, "(::axum::http::StatusCode::from_u16(404).unwrap(), ())", "only 204, 205 and 304 are bare"
+    assert_includes main, "(::axum::http::StatusCode::NO_CONTENT, ())"
+    refute_includes main, "(::axum::http::StatusCode::NOT_FOUND, ())", "only 204, 205 and 304 are bare"
   end
 
   def test_a_turbo_stream_200_is_buffered_for_etag
@@ -104,7 +133,7 @@ class TestRackDefaults < Minitest::Test
         "ok"
       end
     RB
-    assert_includes main, 'v != bare && !v.starts_with(&empty)', "an empty value is not a write"
+    assert_includes main, 'v != BARE && !v.starts_with(EMPTY)', "an empty value is not a write"
     assert_includes main, '.filter(|v| !v.is_empty()).unwrap_or_else(axum_dsl_random_token)', "an empty carried value gets a fresh token"
   end
 

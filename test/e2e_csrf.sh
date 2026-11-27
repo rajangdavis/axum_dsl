@@ -1,17 +1,17 @@
 #!/bin/sh
-# L5 end to end for the CSRF service the DSL generates from examples/csrf.axum.rb: the form carries the token
+# L5 end to end for the CSRF service the DSL generates from examples/csrf/config/application.rbst: the form carries the token
 # from `{{ csrf_token }}`, the token is also a signed HttpOnly cookie, and a write must submit it as the
 # `authenticity_token` form field or as `X-CSRF-Token`; a missing, wrong, forged or cookie-less one is a 403,\n# and an urlencoded body over 2 MiB is a 413.
 # A cross-site write is refused by `use_layer :fetch_metadata` before the token is looked at. Exit zero only
 # when every check passed. Needs curl, sed, dd and tr (the token is read out of the form, and an oversized body is generated).
 # usage: sh test/e2e_csrf.sh [CRATE_DIR]      (default /tmp/axum_dsl_csrf-out)
-# Build the crate first:  ruby exe/axum_dsl build examples/csrf.axum.rb -o /tmp/axum_dsl_csrf-out
+# Build the crate first:  ruby exe/axum_dsl build examples/csrf/config/application.rbst -o /tmp/axum_dsl_csrf-out
 set -eu
 
 dir=${1:-/tmp/axum_dsl_csrf-out}
 host=127.0.0.1
-port=8087        # examples/csrf.axum.rb: `set :port, 8087`
-name=csrf        # examples/csrf.axum.rb: `server "csrf"` names the crate, so names this binary
+port=8087        # examples/csrf/config/application.rbst: `set :port, 8087`
+name=csrf        # examples/csrf/config/application.rbst: `server "csrf"` names the crate, so names this binary
 base="http://$host:$port"
 key=0123456789abcdef0123456789abcdef0123456789
 
@@ -70,7 +70,7 @@ anon() {
 
 if listening; then
 	echo "FAIL: something is already listening on $host:$port, so the service under test cannot bind it."
-	echo "      examples/csrf.axum.rb fixes the port with \`set :port, 8087\`, and this test has no other."
+	echo "      examples/csrf/config/application.rbst fixes the port with \`set :port, 8087\`, and this test has no other."
 	exit 1
 fi
 

@@ -24,9 +24,9 @@ class TestQrCode < Minitest::Test
     end
     get "/qr_code/:id", params: :QrPath do
       url = urlsafe_decode64(params[:id])
-      return halt(500, "") if url.nil?
+      return render plain: "", status: :internal_server_error if url.nil?
       svg = qr_code_svg(url)
-      return halt(422, "") if svg.nil?
+      return render plain: "", status: :unprocessable_entity if svg.nil?
       text(svg, content_type: "image/svg+xml; charset=utf-8")
     end
   RB
@@ -62,7 +62,7 @@ class TestQrCode < Minitest::Test
       end
       get "/d/:id", params: :P do
         url = urlsafe_decode64(params[:id])
-        return halt(500, "") if url.nil?
+        return render plain: "", status: :internal_server_error if url.nil?
         text(url)
       end
     RB

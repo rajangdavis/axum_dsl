@@ -22,14 +22,14 @@ class TestActiveStorageDisk < Minitest::Test
     end
     get "/r/:signed_blob_id", params: :Redirect do
       blob_id = active_storage_verified_id(params[:signed_blob_id], secret: :secret_key)
-      return halt(404, "") if blob_id.nil?
+      return render plain: "", status: :not_found if blob_id.nil?
       path = active_storage_disk_path("abc", "moon.jpg", "image/jpeg", secret: :secret_key)
       headers "Location" => "\#{request_base_url}\#{path}", "X-Rack-Defaults" => "engine"
-      halt(302, "")
+      render plain: "", status: :found
     end
     get "/d/:encoded_key/:filename", params: :Disk do
       key = active_storage_verified_key(params[:encoded_key], secret: :secret_key)
-      return halt(404, "") if key.nil?
+      return render plain: "", status: :not_found if key.nil?
       headers "Content-Disposition" => inline_disposition(params[:filename])
       "ok"
     end

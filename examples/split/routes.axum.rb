@@ -1,5 +1,5 @@
 # typed: true
-# The routes use the params blocks of split/params.axum.rb, spliced in above them by the root file.
+# The routes use the params blocks of params.axum.rb, spliced in above them by the root file.
 fragment do
   get "/sum", params: :Pair, description: "a + b, from a fragment" do
     text((params[:a] + params[:b]).to_s)

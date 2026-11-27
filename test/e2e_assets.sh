@@ -1,5 +1,5 @@
 #!/bin/sh
-# L5 end to end for the file-serving service the DSL generates from examples/assets.axum.rb: start the
+# L5 end to end for the file-serving service the DSL generates from examples/assets/config/application.rbst: start the
 # built binary WITH THE CRATE DIRECTORY AS ITS WORKING DIRECTORY, then assert over HTTP that a `static`
 # mount serves each file type with the right content type, that a missing file and a path-traversal
 # attempt answer an empty 404, that `serve_file` answers its route, that a route's `headers(...)` reach
@@ -14,18 +14,18 @@
 # directory. Started from anywhere else, every file below would be a 404.
 #
 # usage: sh test/e2e_assets.sh [CRATE_DIR]      (default /tmp/axum_dsl_assets-out)
-# Build the crate first:  ruby exe/axum_dsl build examples/assets.axum.rb -o /tmp/axum_dsl_assets-out
+# Build the crate first:  ruby exe/axum_dsl build examples/assets/config/application.rbst -o /tmp/axum_dsl_assets-out
 set -eu
 
 dir=${1:-/tmp/axum_dsl_assets-out}
 host=127.0.0.1
-port=8097      # examples/assets.axum.rb: `set :port, 8097`
-name=assets    # examples/assets.axum.rb: `server "assets"` names the crate, so names this binary
+port=8097      # examples/assets/config/application.rbst: `set :port, 8097`
+name=assets    # examples/assets/config/application.rbst: `server "assets"` names the crate, so names this binary
 base="http://$host:$port"
 # The fixture the crate copy is compared with, read from the tree this script lives in.
 repo=$(dirname "$0")/..
-fixture="$repo/examples/public/index.html"
-fixture2="$repo/examples/public/report.txt"
+fixture="$repo/examples/assets/public/index.html"
+fixture2="$repo/examples/assets/public/report.txt"
 
 fail() { echo "FAIL: $1"; exit 1; }
 has() { command -v "$1" >/dev/null 2>&1; }
@@ -109,7 +109,7 @@ trap 'exit 129' HUP
 # reason to test somebody else's service.
 if listening; then
 	echo "FAIL: something is already listening on $host:$port, so the service under test cannot bind it."
-	echo "      examples/assets.axum.rb fixes the port with \`set :port, 8097\`, and this test has no other."
+	echo "      examples/assets/config/application.rbst fixes the port with \`set :port, 8097\`, and this test has no other."
 	echo "      Nothing was started by this test. Stop what holds $host:$port and run it again."
 	exit 1
 fi
@@ -293,7 +293,7 @@ fi
 # the compiler: Propshaft's rule is `<stem>-<the first 8 hex digits of SHA-1(bytes + "1.0")><ext>` (the fixture
 # refers to no other file), and the bytes come back unchanged.
 has ruby || fail "the fingerprint checks compute SHA-1 with ruby, which is not on PATH"
-fixture_css="$repo/examples/fingerprints/campfire.css"
+fixture_css="$repo/examples/assets/fingerprints/campfire.css"
 digest=$(ruby -rdigest -e 'print Digest::SHA1.hexdigest(File.binread(ARGV[0]) + "1.0")[0, 8]' "$fixture_css") || fail "could not digest $fixture_css"
 [ -n "$digest" ] || fail "empty digest for $fixture_css"
 want_file "fingerprint: the digested stylesheet" "/assets/campfire-$digest.css" 200 "$fixture_css"

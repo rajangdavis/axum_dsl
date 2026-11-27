@@ -73,7 +73,12 @@ module AxumDsl
                     Some(at) => (&pair[..at], &pair[at + 1..]),
                     None => (pair, &[][..]),
                 };
-                if axum_dsl_method_override_unquote(name).as_slice() == b"_method" {
+                let is_method = if name.contains(&b'%') || name.contains(&b'+') {
+                    axum_dsl_method_override_unquote(name).as_slice() == b"_method"
+                } else {
+                    name == b"_method"
+                };
+                if is_method {
                     found = Some(String::from_utf8_lossy(&axum_dsl_method_override_unquote(value)).into_owned());
                 }
             }
@@ -97,19 +102,15 @@ module AxumDsl
             if request.method() != ::axum::http::Method::POST {
                 return next.run(request).await;
             }
-            let urlencoded = request
+            let (urlencoded, multipart) = request
                 .headers()
                 .get(::axum::http::header::CONTENT_TYPE)
                 .and_then(|value| value.to_str().ok())
-                .map(|value| value.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/x-www-form-urlencoded"))
-                .unwrap_or(false);
-            let multipart_type = request
-                .headers()
-                .get(::axum::http::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            let multipart = axum_dsl_is_multipart(&multipart_type);
+                .map(|value| {
+                    let mime = value.split(';').next().unwrap_or("").trim();
+                    (mime.eq_ignore_ascii_case("application/x-www-form-urlencoded"), axum_dsl_is_multipart(value))
+                })
+                .unwrap_or((false, false));
             let mut wanted = None;
             if urlencoded {
                 let (parts, body) = request.into_parts();
@@ -124,8 +125,13 @@ module AxumDsl
                         return refused;
                     }
                 }
-            }
-            else if multipart {
+            } else if multipart {
+                let multipart_type = request
+                    .headers()
+                    .get(::axum::http::header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
                 let (parts, body) = request.into_parts();
                 match ::axum::body::to_bytes(body, AXUM_DSL_MULTIPART_LIMIT).await {
                     Ok(bytes) => {
@@ -139,13 +145,12 @@ module AxumDsl
                     }
                 }
             }
-            let wanted = wanted
-                .or_else(|| request.headers().get("x-http-method-override").map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned()))
-                .unwrap_or_default()
-                .to_ascii_uppercase();
-            if AXUM_DSL_METHOD_OVERRIDE_METHODS.contains(&wanted.as_str()) {
-                if let Ok(method) = ::axum::http::Method::from_bytes(wanted.as_bytes()) {
-                    *request.method_mut() = method;
+            if let Some(raw) = wanted.or_else(|| request.headers().get("x-http-method-override").map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())) {
+                let upper = raw.to_ascii_uppercase();
+                if AXUM_DSL_METHOD_OVERRIDE_METHODS.contains(&upper.as_str()) {
+                    if let Ok(method) = ::axum::http::Method::from_bytes(upper.as_bytes()) {
+                        *request.method_mut() = method;
+                    }
                 }
             }
             next.run(request).await

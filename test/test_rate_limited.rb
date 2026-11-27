@@ -23,7 +23,7 @@ class TestRateLimited < Minitest::Test
   end
 
   def test_counts_per_name_and_client_address
-    out = main('return halt(429, "no") if rate_limited?("sessions", to: 10, within: 180)' "\n  " '"ok"')
+    out = main('return render plain: "no", status: :too_many_requests if rate_limited?("sessions", to: 10, within: 180)' "\n  " '"ok"')
     assert_includes out, 'axum_dsl_rate_limited("sessions", axum_dsl_request_ip(&__headers, __peer), 10, 180)'
     assert_includes out, "fn axum_dsl_rate_limited(name: &str, client: String, to: u64, within: u64) -> bool"
     assert_includes out, "fn axum_dsl_request_ip(", "the client address is request_ip's"

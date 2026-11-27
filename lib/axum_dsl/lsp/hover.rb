@@ -44,8 +44,15 @@ module AxumDsl
       def statement(analysis, lines, call)
         return nil if call.nil? || call.receiver
 
-        query = AxumSource.statements(analysis.ir)[call.name.to_s]
-        query && item(lines, call.message_loc, AxumSource.statement_markdown(query))
+        query = AxumSource.statements(analysis.ir)[call.name.to_s.delete_suffix("!")]
+        if query
+          text = AxumSource.statement_markdown(query, AxumSource.migration_sql(analysis.ir))
+          text += "\n\n`#{call.name}` is the raising form: the row, or ActiveRecord::RecordNotFound when there is none." if call.name.to_s.end_with?("!")
+          return item(lines, call.message_loc, text)
+        end
+
+        kinds = AxumSource.helper_raises(analysis.ir, call.name.to_s)
+        kinds && item(lines, call.message_loc, "**`#{call.name}`** - helper\n\n- #{AxumSource.raises_text(kinds, "helper `#{call.name}`")}")
       end
 
       # What the compiler typed that is not a declaration (those are described from SIG): a parameter, a local

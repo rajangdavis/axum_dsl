@@ -1,5 +1,5 @@
 #!/bin/sh
-# L5 end to end for the Rails-format signed cookies the DSL generates from examples/login_rails.axum.rb: a
+# L5 end to end for the Rails-format signed cookies the DSL generates from examples/login_rails/config/application.rbst: a
 # running service must accept the cookie Rails itself would write, and the cookie the service writes must
 # verify in Ruby. A unit test can pin the emitted Rust; only this shows the two implementations agree on the
 # wire. Every value here is computed by Ruby from the documented algorithm, not from the compiler's Rust:
@@ -22,13 +22,13 @@
 # Exit zero only when every check passed. Needs curl and ruby.
 #
 # usage: sh test/e2e_login_rails.sh [CRATE_DIR]      (default /tmp/axum_dsl_login_rails-out)
-# Build the crate first:  ruby exe/axum_dsl build examples/login_rails.axum.rb -o /tmp/axum_dsl_login_rails-out
+# Build the crate first:  ruby exe/axum_dsl build examples/login_rails/config/application.rbst -o /tmp/axum_dsl_login_rails-out
 set -eu
 
 dir=${1:-/tmp/axum_dsl_login_rails-out}
 host=127.0.0.1
-port=8096         # examples/login_rails.axum.rb: `set :port, 8096`
-name=login_rails  # examples/login_rails.axum.rb: `server "login_rails"` names the crate, so names this binary
+port=8096         # examples/login_rails/config/application.rbst: `set :port, 8096`
+name=login_rails  # examples/login_rails/config/application.rbst: `server "login_rails"` names the crate, so names this binary
 base="http://$host:$port"
 key=0123456789abcdef0123456789abcdef0123456789
 other_key=abcdef0123456789abcdef0123456789abcdef01
@@ -219,7 +219,7 @@ req() {
 
 if listening; then
 	echo "FAIL: something is already listening on $host:$port, so the service under test cannot bind it."
-	echo "      examples/login_rails.axum.rb fixes the port with \`set :port, 8096\`, and this test has no other."
+	echo "      examples/login_rails/config/application.rbst fixes the port with \`set :port, 8096\`, and this test has no other."
 	exit 1
 fi
 

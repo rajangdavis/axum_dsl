@@ -21,6 +21,8 @@ make probe          # which body constructs compile today
 make e2e-NAME       # build one example and talk HTTP to it (add, validate, assets, views, proxy, case, split, hatches, notes, login, tls, dev;
                     # hatches needs printf, tr and sh on PATH, and ruby for one optional check)
 make e2e            # e2e-add
+make golden         # re-pin test/golden/ after an intended emitter change; review the diff
+make schema-check   # check every example's queries against its migrations (no server)
 make rbi            # regenerate rbi/dsl.rbi from the compiler's signature table
 make rbi-helpers    # write sorbet/rbi/axum_dsl/dsl_helpers.rbi from the examples' helpers
 make gen-diff       # generate the Rust tests from the shim catalog
@@ -30,7 +32,7 @@ make deps           # bundle install
 
 - Every string method in the body language has a catalog entry with literal examples (`spec/shims/`).
   `test-ruby` runs them against real Ruby and `test-diff` is meant to run the same examples against the
-  generated Rust, so the two must agree.
+  generated Rust (the generator writes `shimcheck/Cargo.toml` from `regex` plus each binding's crates), so the two must agree.
 - Every refusal the compiler makes is meant to have a file under `test/refusals/` that must be refused
   with that message.
 - Every cargo invocation shares one target dir (`CARGO_TARGET_DIR`, default `/tmp/axum_dsl_target`), so
@@ -48,7 +50,7 @@ make deps           # bundle install
 and drive it over HTTP); without that variable its emitted-text half still runs inside `test-ruby`, and so
 do the LSP test and the refusal fixtures. `make test-diff` regenerates `shimcheck/tests/shims.rs` with
 `bin/gen_shim_tests` and runs `cargo test` in `shimcheck/`; both that crate and `test/test_routes.rb` are
-in the tree now. `make e2e-add` builds `examples/add.axum.rb` to `/tmp/axum_dsl_add-out` and drives it with
+in the tree now. `make e2e-add` builds `examples/add/config/application.rbst` to `/tmp/axum_dsl_add-out` and drives it with
 `test/e2e_add.sh`, and works when cargo is available. `make dsl-check`, `make test-ruby`, `make rbi`,
 `make rbi-check`, `make rbi-helpers(-check)` and `make probe` work today, and `make typecheck` runs
 `rbi-check`, `rbi-helpers-check` and then `srb tc` over `sorbet/config`'s `--dir=examples` (every
@@ -61,7 +63,8 @@ example) and the rbi dirs — the `rbi/dsl.rbi` body-surface gap it used to fail
 |------|------|
 | `exe/axum_dsl` | the command |
 | `lib/axum_dsl/` | signature table, reader, body transpiler, regex translator, emitter, bindings loader, error mapping, notifications, and the generators (`rbi.rb`, `docs.rb`, `skill.rb`) |
-| `lib/axum_dsl/lsp/` | the language server (`lsp.rb`, `server.rb`, `sources.rb`, `analysis.rb`, `hover.rb`, `completion.rb`, `sig_doc.rb`, `position.rb`): diagnostics from the compiler over the open buffer, hover and completion from `SIG`, and the open-buffer registry |
+| `lib/axum_dsl/lsp/` | the language server (`lsp.rb`, `server.rb`, `sources.rb`, `analysis.rb`, `hover.rb`, `completion.rb`, `definition.rb`, `sig_doc.rb`, `position.rb`, ...): diagnostics from the compiler over the open buffer, hover and completion from `SIG` and the type graph, definition and references, and the open-buffer registry |
+| `lib/axum_dsl/type_graph.rb`, `console.rb`, `console_rust.rb` | the type-derivation graph (`axum_dsl graph`, LSP hover chains) and the typed console ([Console](console.md)) |
 | `spec/shims/string.yml` | the shim catalog: each string method, its Rust template, literal examples |
 | `rbi/` | generated Sorbet description of the DSL (do not edit `dsl.rbi`) and a stub for a prism RBI bug |
 | `examples/` | the services listed in [Examples](examples.md) |

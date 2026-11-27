@@ -1,5 +1,5 @@
 #!/bin/sh
-# L5 end to end for the locales service the DSL generates from examples/locales.axum.rb: start the built binary,
+# L5 end to end for the locales service the DSL generates from examples/locales/config/application.rbst: start the built binary,
 # speak HTTP to it, and check Rails-style i18n over the wire -- the default locale (English) with no parameter, the
 # interpolated `%{name}`, `?locale=es` for the Spanish texts, the English fallback for a key only `en` holds, an
 # unknown or empty `locale` answered in the default, `t("health.ok")` in a route body in both locales, and an
@@ -7,13 +7,13 @@
 # Exit zero only when every check passed. Needs curl (or ruby).
 #
 # usage: sh test/e2e_locales.sh [CRATE_DIR]      (default /tmp/axum_dsl_locales-out)
-# Build the crate first:  ruby exe/axum_dsl build examples/locales.axum.rb -o /tmp/axum_dsl_locales-out
+# Build the crate first:  ruby exe/axum_dsl build examples/locales/config/application.rbst -o /tmp/axum_dsl_locales-out
 set -eu
 
 dir=${1:-/tmp/axum_dsl_locales-out}
 host=127.0.0.1
-port=8088       # examples/locales.axum.rb: `set :port, 8088`
-name=locales    # examples/locales.axum.rb: `server "locales"` names the crate, so names this binary
+port=8088       # examples/locales/config/application.rbst: `set :port, 8088`
+name=locales    # examples/locales/config/application.rbst: `server "locales"` names the crate, so names this binary
 base="http://$host:$port"
 
 fail() { echo "FAIL: $1"; exit 1; }
@@ -85,7 +85,7 @@ trap 'exit 129' HUP
 # reason to test somebody else's service.
 if listening; then
 	echo "FAIL: something is already listening on $host:$port, so the service under test cannot bind it."
-	echo "      examples/locales.axum.rb fixes the port with \`set :port, 8088\`, and this test has no other."
+	echo "      examples/locales/config/application.rbst fixes the port with \`set :port, 8088\`, and this test has no other."
 	echo "      Nothing was started by this test. Stop what holds $host:$port and run it again."
 	exit 1
 fi

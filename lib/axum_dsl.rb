@@ -4,30 +4,21 @@ require "prism"
 require "digest"
 require_relative "axum_dsl/version"
 require "json"
+# The sibling r2r-core checkout (the Gemfile's path entry) wins over an installed gem, so a change to it is seen
+# without a reinstall; an installed dialect gem has no sibling and loads the installed r2r-core.
+r2r_core_sibling = File.expand_path("../../r2r-core/lib", __dir__)
+$LOAD_PATH.unshift(r2r_core_sibling) if File.directory?(r2r_core_sibling)
+require "r2r_core"
 
 module AxumDsl
-  # `suggestions` is the optional list of nearby valid names a "did you mean" hint was built from.
-  class CompileError < StandardError
-    attr_reader :suggestions
+  # The kernel's error (message, suggestions, diagnostics) and its Diag; only the path to show is ours.
+  CompileError = R2rCore::CompileError
 
-    def initialize(msg = nil, suggestions: [])
-      super(msg)
-      @suggestions = suggestions
-    end
-  end
-
-  # Shared diagnostics: every error is "FILE:LINE:COL: message" (col is 1-based).
   module Diag
-    def nodename(node) = node.class.name.split("::").last
+    include R2rCore::Diag
 
-    # `word:` is the misspelt name and `from:` the valid ones: the nearest are appended as "; did you mean
-    # `x`?" and carried in CompileError#suggestions.
-    def bad(node, msg, word: nil, from: nil)
-      loc = node.location
-      near = word && from ? Suggest.nearest_n(word, from) : []
-      msg = "#{msg}; did you mean #{near.map { |n| "`#{n}`" }.join(" or ")}?" unless near.empty?
-      raise CompileError.new("#{AxumDsl.file_of(node) || @path}:#{loc.start_line}:#{loc.start_column + 1}: #{msg}", suggestions: near)
-    end
+    def diag_file(node) = AxumDsl.file_of(node) || @path
+    def diag_code = "E-WEB"
   end
 
   # The file each parse came from, for the files `use_dsl` splices in. A Prism node knows its parse's Source
@@ -59,9 +50,9 @@ module AxumDsl
   # The notes accumulate in the module across compiles; a long-lived process (the language server) compiles
   # many times, so every compile starts from an empty set. `check` and `build` read once and report, so this
   # is invisible to them.
-  def self.read(path, types: nil, graph: nil)
+  def self.read(path, types: nil, graph: nil, autoload_order: nil)
     Notify.reset!
-    Reader.new(path, types: types, graph: graph).read
+    Reader.new(path, types: types, graph: graph, autoload_order: autoload_order).read
   end
 
   # A short content digest, for a notice that names which bytes of an input a build read: a driver can
@@ -69,7 +60,12 @@ module AxumDsl
   def self.short_digest(text) = Digest::SHA256.hexdigest(text)[0, 12]
 end
 
-require_relative "axum_dsl/suggest"
+module AxumDsl
+  # The plain shared modules are aliased; the host-bound ones are installed below, where each is first needed.
+  Suggest = R2rCore::Suggest
+  RegexTranslate = R2rCore::RegexTranslate
+  CompositeTypes = R2rCore::CompositeTypes
+end
 begin
   require "laws"
 rescue LoadError
@@ -79,12 +75,10 @@ rescue LoadError
 end
 require_relative "axum_dsl/schema"
 require_relative "axum_dsl/notify"
-require_relative "axum_dsl/regex_translate"
-require_relative "axum_dsl/bindings"
-require_relative "axum_dsl/composite_types"
-require_relative "axum_dsl/type_names"
+R2rCore.install(AxumDsl, :bindings)
+R2rCore.install(AxumDsl, :type_names, scalars: { time: "Time" }, struct_fields: { "upload" => "Upload" })
 require_relative "axum_dsl/type_graph"
-require_relative "axum_dsl/json_literal"
+R2rCore.install(AxumDsl, :json_literal)
 require_relative "axum_dsl/views"
 require_relative "axum_dsl/locales"
 require_relative "axum_dsl/db"
@@ -109,14 +103,15 @@ require_relative "axum_dsl/front"
 require_relative "axum_dsl/cable"
 require_relative "axum_dsl/response_cache"
 require_relative "axum_dsl/sanitize"
-require_relative "axum_dsl/body"
+require_relative "axum_dsl/body_surface"
 require_relative "axum_dsl/cargo_build"
 require_relative "axum_dsl/console_rust"
 require_relative "axum_dsl/console"
-require_relative "axum_dsl/lockfile"
+R2rCore.install(AxumDsl, :lockfile)
 require_relative "axum_dsl/manifest"
-require_relative "axum_dsl/rbi"
+R2rCore.install(AxumDsl, :rbi)
 require_relative "axum_dsl/relation_queries"
+require_relative "axum_dsl/decl_dag"
 require_relative "axum_dsl/reader"
 require_relative "axum_dsl/emit"
 require_relative "axum_dsl/emit_diff"

@@ -20,8 +20,8 @@ class TestNotFoundSkip < Minitest::Test
   APP = <<~RB
     server "nf", version: "0.1.0"
 
-    before :authenticate do
-      return redirect("/login") if request_path != "/login"
+    before_action :authenticate do
+      return redirect_to("/login") if request_path != "/login"
       "continue"
     end
 

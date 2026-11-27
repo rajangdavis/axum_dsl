@@ -3,5 +3,5 @@ server "refuse", version: "0.1.0"
 set :port, 8080
 
 get "/x" do
-  render :x, status: :unauthorized
+  render :x, status: "401"
 end

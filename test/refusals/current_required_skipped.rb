@@ -6,8 +6,8 @@ current :who, returns: :string?, required: :authenticate do
   request_ip
 end
 
-before :authenticate do
-  return redirect("/login") if current(:who).nil?
+before_action :authenticate do
+  return redirect_to("/login") if current(:who).nil?
   "continue"
 end
 

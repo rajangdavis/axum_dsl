@@ -1,0 +1,9 @@
+model do
+  record :Thing do
+    field :id, :i64
+  end
+  query :thing, args: { id: :i64 }, returns: :Thing?, sql: "SELECT 1 AS id WHERE :id = 1"
+  def thing_or_none(id)
+    thing(id: id)
+  end
+end

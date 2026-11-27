@@ -10,7 +10,7 @@ module AxumDsl
   #     segment capture takes no `.`, as a Rails segment parameter does not, so `/boosts/5.turbo_stream` is rewritten;
   #   * the extension is taken off the path and `format=<format>` is added to the query (where a params field `format`
   #     or rack_defaults' format check reads it); for a format below, Accept becomes its MIME type, so
-  #     `turbo_stream_request?` and every Accept-negotiated answer see the format, as Rails' respond_to does. Another
+  #     `turbo_stream_request?` and every Accept-negotiated answer see the format, as Rails' respond_to does (see docs/controllers.md, `respond_to`). Another
   #     extension (`/account.873240054`, Rails' `form_with model:` URL for a singular resource) only routes.
   # A path that is a route as sent (`/account/users.turbo_stream`, `/webmanifest.json`) is left alone. Like
   # :method_override it wraps the finished router, outside every other layer.
@@ -81,25 +81,30 @@ module AxumDsl
         }
 
         async fn axum_dsl_format_extension(mut request: ::axum::extract::Request, next: ::axum::middleware::Next) -> ::axum::response::Response {
-            let path = request.uri().path().to_string();
-            let last = path.rsplit('/').next().unwrap_or("");
-            // Any extension is a format to Rails' router (`(.:format)` takes /[^\/.?]+/); only a known one names a MIME type.
-            let found = last.rsplit_once('.').filter(|(base, ext)| !base.is_empty() && !ext.is_empty()).map(|(_, ext)| {
-                (ext.to_string(), AXUM_DSL_FORMATS.iter().find(|(format, _)| *format == ext).map(|(_, mime)| *mime))
-            });
-            if let Some((format, mime)) = found {
-                let stripped = &path[..path.len() - format.len() - 1];
-                if !axum_dsl_format_routed(&path) && axum_dsl_format_routed(stripped) {
-                    let query = match request.uri().query() {
-                        Some(query) if !query.is_empty() => format!("{query}&format={format}"),
-                        _ => format!("format={format}"),
-                    };
-                    if let Ok(uri) = format!("{stripped}?{query}").parse::<::axum::http::Uri>() {
-                        *request.uri_mut() = uri;
-                        if let Some(mime) = mime {
-                            request.headers_mut().insert(::axum::http::header::ACCEPT, ::axum::http::HeaderValue::from_static(mime));
+            // Fast-path: almost no request carries a `.format` extension; avoid allocating `path` unless the last segment has `.`.
+            let rewrite = {
+                let path = request.uri().path();
+                let last = path.rsplit('/').next().unwrap_or("");
+                last.rsplit_once('.')
+                    .filter(|(base, ext)| !base.is_empty() && !ext.is_empty())
+                    .and_then(|(_, ext)| {
+                        let stripped = &path[..path.len() - ext.len() - 1];
+                        if !axum_dsl_format_routed(path) && axum_dsl_format_routed(stripped) {
+                            let mime = AXUM_DSL_FORMATS.iter().find(|(format, _)| *format == ext).map(|(_, mime)| *mime);
+                            let uri_str = match request.uri().query() {
+                                Some(query) if !query.is_empty() => format!("{stripped}?{query}&format={ext}"),
+                                _ => format!("{stripped}?format={ext}"),
+                            };
+                            uri_str.parse::<::axum::http::Uri>().ok().map(|uri| (uri, mime))
+                        } else {
+                            None
                         }
-                    }
+                    })
+            };
+            if let Some((uri, mime)) = rewrite {
+                *request.uri_mut() = uri;
+                if let Some(mime) = mime {
+                    request.headers_mut().insert(::axum::http::header::ACCEPT, ::axum::http::HeaderValue::from_static(mime));
                 }
             }
             next.run(request).await

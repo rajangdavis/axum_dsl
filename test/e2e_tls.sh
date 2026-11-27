@@ -1,17 +1,17 @@
 #!/bin/sh
-# L5 end to end for the axum service the DSL generates from examples/tls.axum.rb: its `set :listener` is
-# a TLS listener written in Rust (examples/rust/tls_listener.rs, tokio-rustls), so start it with a
+# L5 end to end for the axum service the DSL generates from examples/tls/config/application.rbst: its `set :listener` is
+# a TLS listener written in Rust (examples/tls/rust/tls_listener.rs, tokio-rustls), so start it with a
 # throwaway self-signed certificate and check that HTTPS answers, that plain HTTP on the same port does
 # not, and that the request log (plain `use_layer :trace`) names the request. Exit zero only when every
 # check passed. Needs curl and openssl; without openssl it prints a skip note and exits zero.
 # usage: sh test/e2e_tls.sh [CRATE_DIR]      (default /tmp/axum_dsl_tls-out)
-# Build the crate first:  ruby exe/axum_dsl build examples/tls.axum.rb -o /tmp/axum_dsl_tls-out
+# Build the crate first:  ruby exe/axum_dsl build examples/tls/config/application.rbst -o /tmp/axum_dsl_tls-out
 set -eu
 
 dir=${1:-/tmp/axum_dsl_tls-out}
 host=127.0.0.1
-port=8098       # examples/tls.axum.rb: `set :port, 8098` (add 8080, views 8091, validate 8093, proxy 8095, assets 8097)
-name=tls        # examples/tls.axum.rb: `server "tls"` names the crate, so names this binary
+port=8098       # examples/tls/config/application.rbst: `set :port, 8098` (add 8080, views 8091, validate 8093, proxy 8095, assets 8097)
+name=tls        # examples/tls/config/application.rbst: `server "tls"` names the crate, so names this binary
 secure="https://$host:$port"
 plain="http://$host:$port"
 
@@ -82,7 +82,7 @@ trap 'exit 129' HUP
 # a reason to test somebody else's service.
 if occupied; then
 	echo "FAIL: something is already listening on $host:$port, so the service under test cannot bind it."
-	echo "      examples/tls.axum.rb fixes the port with \`set :port, 8098\`, and this test has no other."
+	echo "      examples/tls/config/application.rbst fixes the port with \`set :port, 8098\`, and this test has no other."
 	echo "      Nothing was started by this test. Stop what holds $host:$port and run it again."
 	exit 1
 fi

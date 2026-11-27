@@ -148,18 +148,17 @@ module AxumDsl
       one part needs `in:` on each. A field's type is a scalar (`:i32`, `:i64`, `:f64`, `:bool`, `:string`), a
       list (`:string_list`, `:i64_list`, `:f64_list`, also `list(:string)`), a typed map with string keys and
       one value type (`map(:i64)`, `map(list(:string))`, `map(map(:i64))`), or the CamelCase name of another
-      `params` declared above it (a nested object, read as `address.city`, or `address&.city` when the field
+      `params`, declared above or below it (a nested object, read as `address.city`, or `address&.city` when the field
       is `optional: true`). `format:` (`:email`, `:uri`, ...) is advice to the client and is not checked.
 
       A route ends in a response. The last expression of the body is the body of the response as text
       (Sinatra's rule), and the response helpers say otherwise: `text(s)`, `html(s)`, `json(value)`,
-      `redirect(path)` (a 302), `render(name, locals: {...})` (a view: a `.html` file beside the DSL file,
+      `redirect_to(path)` (a 302), `render(name, locals: {...})` (a view: a `.html` file beside the DSL file,
       read at compile time and compiled into the emitted Rust, wrapped in the `set :layout` layout unless
-      `layout:` names another or `layout: nil` opts out; a view may write `{{ partial :name, key: value }}`
-      to inline `views/name.html`, whose markers read only the call's arguments) and `halt(status, body)`
-      (stop here with that
-      status; `halt(status)` sends no
-      body). `text`, `html`, `json` and `render` take `status:` and `content_type:` on the value they return. `status(...)`, `content_type(...)` and `headers(...)` are statements, not values; `content_type`
+      `layout:` names another or `layout: false` opts out; a view may write `{{ partial :name, key: value }}`
+      to inline `views/name.html`, whose markers read only the call's arguments) and `head :status`
+      (an empty body with that status) or `render plain: body, status: :status` (`halt(status[, body])` is the old
+      spelling: it still compiles, with an N-DEPRECATED-FEATURE notice). `text`, `html`, `json` and `render` take `status:` and `content_type:` on the value they return. `status(...)`, `content_type(...)` and `headers(...)` are statements, not values; `content_type`
       is only meaningful in a `before` filter, where it is the default for the routes that follow, and
       `headers \"Cache-Control\" => \"no-store\"` adds header lines to the response. A `before` filter
       runs before every route that follows it; `not_found` answers a request that matched no route; `error`
@@ -172,9 +171,9 @@ module AxumDsl
       and non-SQL work does not belong in a retried/rolled-back unit. The block is a `move` closure in Rust, so a
       value it uses is moved into it; clone it or compute it outside if the body needs it afterwards.
 
-      A `helper` declares a typed function that route bodies and later helpers call by name: `helper :name,
-      args: [:string], returns: :string do |text| ... end`. A helper may only call helpers declared above
-      it, so recursion cannot happen, and a helper that nothing calls is refused. `setting :name, env:
+      A `helper` declares a typed function that route bodies and other helpers call by name: `helper :name,
+      args: [:string], returns: :string do |text| ... end`. Declaration order does not matter, but a helper
+      that reaches itself is refused, so recursion cannot happen, and a helper that nothing calls is refused. `setting :name, env:
       "VAR"` declares a value read from the environment when the service starts (`default:`, `optional:`,
       `secret:`, `type:`); a body reads it with `setting(:name)`.
 
@@ -213,7 +212,7 @@ module AxumDsl
       `name = expression` locals, guard clauses (`return "x" if cond`, `raise "msg" unless cond`),
       `status(...)`/`headers(...)` statements, `content_type(...)` in a `before` filter, and `.each { ... }` loops are allowed. The last
       expression is the response; a plain string is the text, and `text(...)`, `html(...)`, `json(...)`,
-      `redirect(...)` and `halt(...)` say otherwise. `return` ends the request with that string, even from
+      `redirect_to(...)`, `head ...` and `render plain: ...` say otherwise. `return` ends the request with that string, even from
       inside a block. `raise "message"` ends it as an error: the `error` filter answers, or the generated
       service answers a plain 500 when there is none.
 
@@ -270,7 +269,7 @@ module AxumDsl
       are always written out: `:string`, `:i32`, `:i64`, `:f64`, `:bool`, `:string_list`, `:i64_list`,
       `:f64_list`, and a trailing ? makes a parameter or result nil-able (`:string?`, `:i64?`, ...). A helper
       may also take keyword parameters: `kw: { sep: [:string, false] }` with `do |text, sep: "-"| ... end`,
-      called as `name(text, sep: ",")`. A helper may only call helpers declared above it. It may use
+      called as `name(text, sep: ",")`. A helper that reaches itself is refused. It may use
       `return`, `raise` and checked arithmetic; a failure becomes the request's error. A helper that nothing
       calls is refused. Sorbet cannot know names declared in the DSL, so run `axum_dsl rbi FILE...` to write
       their signatures to `sorbet/rbi/axum_dsl/dsl_helpers.rbi` and keep the file `# typed: true`; the
@@ -480,6 +479,7 @@ module AxumDsl
       when :setting then "a string, number or true/false literal, or a symbol naming what the setting points at, such as the view `set :layout` names"
       when :default then "a string, number or true/false literal, or a list of them for a list field"
       when :fieldtype then "a type symbol (#{(TYPES.keys + FIELD_LISTS + FIELD_UPLOADS).map(&:inspect).join(', ')}, map(...), list(...), or the CamelCase name of another params to nest an object)"
+      when :errclass then "a Rails error class, such as ActiveRecord::RecordNotFound or ActiveSupport::MessageVerifier::InvalidSignature"
       when :num then "number literal"
       when :uint then "non-negative integer literal"
       when :snake then "snake_case symbol"
@@ -487,8 +487,15 @@ module AxumDsl
       when :camel then "CamelCase symbol"
       when :camel_or_actions then "CamelCase symbol for every action, or a hash by action, such as { edit: :BotPath, update: :BotUpdate }"
       when :str_or_actions then "string for every action, or a hash by action, such as { index: \"Chat bots\", new: \"New chat bot\" }"
+      when :private_or_actions then "`:private` for every action, or a hash by action, such as { index: :private }"
+      when :snakes_or_actions then "array of snake_case symbols for every action, or a hash of them by action, such as { new: [:authenticate] }"
+      when :actions then "hash by action of the def each reaches, such as { create: :test_notification }"
       when :model_name then "model name, a symbol such as :Room or a string such as \"Account::Bot\""
+      when :callback_body then "block or lambda of `self.column ||= value` statements, such as `{ self.token ||= Random.uuid }`"
+      when :condition then "predicate def name such as :safe_request?, or a lambda such as `-> { request.get? }`"
       when :lambda then "lambda, such as `-> { where(...) }` or `->(arg) { where(...) }`"
+      when :enum_values then "array of symbols such as %i[member bot] (values 0, 1, ...), a hash such as { active: 0, deactivated: 1 } or { a: \"a\" }, or %w[a b].index_by(&:itself) (string values)"
+      when :enum_prefix then "snake_case symbol such as :involved_in, or true for the column name"
       when :htypes then "array of helper type symbols, such as [:string, :i64?]"
       when :types then "array of type symbols"
       when :helper_kw then "hash of `name: [type, required]` keyword parameters"

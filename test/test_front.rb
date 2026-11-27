@@ -34,7 +34,7 @@ class TestFront < Minitest::Test
     main = files["src/main.rs"]
     order = main.scan(/\.layer\(([^\n]*)\)/).flatten.map { |l| l[/axum_dsl_\w+|TraceLayer/] }.compact
     assert_operator order.index("axum_dsl_rack_defaults"), :<, order.index("axum_dsl_front"), "the ETag is over the identity body"
-    assert_includes files["Cargo.toml"], 'flate2 = "1"'
+    assert_includes files["Cargo.toml"], 'flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }'
     assert_includes main, "const AXUM_DSL_FRONT_CAPACITY: usize = 64 * 1024 * 1024;", "Thruster's CACHE_SIZE default"
   end
 

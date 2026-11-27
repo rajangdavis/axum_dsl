@@ -2,7 +2,7 @@
 server "refuse", version: "0.1.0"
 set :port, 8080
 
-before :authenticate do
+before_action :authenticate do
   "continue"
 end
 

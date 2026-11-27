@@ -160,7 +160,7 @@ class TestLocales < Minitest::Test
   end
 
   def test_a_view_marker_resolves_the_lazy_key_against_its_path_and_escapes
-    main = compile(%(get "/" do\n  render "bots/index", layout: nil, locals: { who: "Ada" }\nend\n),
+    main = compile(%(get "/" do\n  render "bots/index", layout: false, locals: { who: "Ada" }\nend\n),
                    views: { "bots/index.html" => %(<h1>{{ t ".title" }}</h1><p>{{ t "greeting", name: who }}</p>\n) })
     assert_includes main, %(_ => "Bots".to_string(),) # bots.index.title
     assert_includes main, "axum_dsl_html_escape_into(&mut __out, &axum_dsl_t_0(__locale));"
@@ -169,25 +169,25 @@ class TestLocales < Minitest::Test
 
   def test_a_partial_is_scoped_by_its_own_path
     views = { "home.html" => %({{ partial :form_field }}\n), "form_field.html" => %(<b>{{ t ".title" }}</b>\n) }
-    msg = refusal(%(get "/" do\n  render :home, layout: nil\nend\n), views: views)
+    msg = refusal(%(get "/" do\n  render :home, layout: false\nend\n), views: views)
     assert_includes msg, "views/form_field.html:1:"
     assert_includes msg, "the key `form_field.title` is missing"
   end
 
   def test_a_view_marker_refuses_a_missing_key_at_the_views_own_line
-    msg = refusal(%(get "/" do\n  render :home, layout: nil\nend\n), views: { "home.html" => %(<p>x</p>\n<p>{{ t ".nope" }}</p>\n) })
+    msg = refusal(%(get "/" do\n  render :home, layout: false\nend\n), views: { "home.html" => %(<p>x</p>\n<p>{{ t ".nope" }}</p>\n) })
     assert_includes msg, "views/home.html:2:"
     assert_includes msg, "the key `home.nope` is missing from the default locale `en`"
   end
 
   def test_a_view_marker_checks_its_interpolation
-    msg = refusal(%(get "/" do\n  render :home, layout: nil\nend\n), views: { "home.html" => %(<p>{{ t "greeting" }}</p>\n) })
+    msg = refusal(%(get "/" do\n  render :home, layout: false\nend\n), views: { "home.html" => %(<p>{{ t "greeting" }}</p>\n) })
     assert_includes msg, "views/home.html:1:"
     assert_includes msg, "missing the interpolation argument `name:`"
   end
 
   def test_a_local_named_t_is_still_a_marker
-    main = compile(%(get "/" do\n  render :home, layout: nil, locals: { t: "x" }\nend\n), files: {}, views: { "home.html" => "<p>{{ t }}</p>\n" })
+    main = compile(%(get "/" do\n  render :home, layout: false, locals: { t: "x" }\nend\n), files: {}, views: { "home.html" => "<p>{{ t }}</p>\n" })
     refute_includes main, "axum_dsl_locale"
   end
 end

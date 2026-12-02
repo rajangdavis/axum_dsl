@@ -553,7 +553,7 @@ def mail(to:, subject:, text: nil, html: nil, from: nil); end
 sig { params(name: String, version: String).void }
 def server(name, version:); end
 
-sig { params(name: String, version: String, blk: T.proc.bind(ApplicationScope).void).void }
+sig { params(name: String, version: String, blk: T.untyped).void }
 def application(name, version:, &blk); end
 
 sig { params(name: Symbol, value: T.any(String, Symbol, Integer, Float, T::Boolean)).void }

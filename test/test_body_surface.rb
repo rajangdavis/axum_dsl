@@ -73,6 +73,14 @@ class TestBodySurface < Minitest::Test
                  "rbi/dsl.rbi is stale: run `make rbi` (or `ruby bin/gen_rbi`)"
   end
 
+  def test_every_bound_scope_class_is_defined_in_the_rbi
+    rbi = File.read(File.expand_path("../rbi/dsl.rbi", __dir__))
+    defined_classes = rbi.scan(/^class ([A-Z][A-Za-z0-9_]*)\b/).flatten
+    rbi.scan(/T\.proc\.bind\(([A-Z][A-Za-z0-9_]*)\)/).flatten.uniq.each do |scope|
+      assert_includes defined_classes, scope, "rbi/dsl.rbi binds #{scope} but never defines `class #{scope}`"
+    end
+  end
+
   # AX11 (a): `redirect` is a 302, not axum's `Redirect::to` (303), and it is still a :response value.
   def test_redirect_is_a_302_by_default
     main = compile(<<~RB)

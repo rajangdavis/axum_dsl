@@ -73,10 +73,10 @@ def method_src(name, sig)
   end
   case sig[:block]
   when :decls
-    # A fragment holds what a file holds, and application_controller holds top-level calls; the file level IS this
+    # A fragment holds what a file holds, and application/application_controller hold top-level calls; the file level IS this
     # rbi's top level, which has no scope class of its own: their blocks are untyped. Every other decl block names the
     # class it binds.
-    block_type = %i[fragment application_controller].include?(name) ? "T.untyped" : "T.proc.bind(#{scope(name)}).void"
+    block_type = %i[fragment application application_controller].include?(name) ? "T.untyped" : "T.proc.bind(#{scope(name)}).void"
     block_type = "T.nilable(#{block_type})" if sig[:optional_block]
     sparams << "blk: #{block_type}"
     defs << "&blk"

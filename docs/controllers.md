@@ -1,5 +1,7 @@
 # Controllers
 
+_See also: [Getting started](getting-started.md), [Namespaces](namespaces.md), [Ruby* language guide](ruby-star.md), [The DSL](dsl.md)._
+
 A `controller` groups routes the way a Rails controller does, with its own `before` filters and private methods. A `controller do` with no name takes it from its file under `controllers/`, and a last segment ending in `_controller` drops that suffix, so `app/controllers/accounts/bots_controller.rbst` (or `accounts/bots.rb`) is `"Accounts::Bots"` and `resources :rooms` finds `rooms_controller.rb`.
 
 ```ruby
@@ -63,7 +65,7 @@ end
 - **Actions as defs.** `get "/rooms/:id", action: :show` with no block uses `def show` as the action; `action:` with
   a block is the inline action, named for the filters. A route with neither is refused. An action def takes no
   parameters (read inputs with `params[...]`).
-- **Routes in a file.** A `fragment do` file, spliced with `use_dsl "routes.axum.rb"`, may hold routes with
+- **Routes in a file.** A `fragment do` file (such as autoloaded `config/routes.rbst`, or spliced with `use_dsl "routes.rbst"` in a flat app) may hold routes with
   `controller: "Rooms", action: :show` and no block; the action def and its `before` filters are the
   controller's. The route table and the controller files stay in step at compile time.
 - **Resources.** `resources :rooms, only: [:show], params: :RoomPath` in a routes file (or at the top level)
@@ -137,7 +139,7 @@ end
 A file `use_dsl` includes holds one top-level call, which says what kind of file it is:
 
 ```ruby
-# controllers/accounts/bots.axum.rb               # models/room.axum.rb
+# app/controllers/accounts/bots_controller.rbst   # app/models/room.rbst
 controller do      # "Accounts::Bots"             model do      # "Room"
   before_action :ensure_can_administer                     record :Room do ... end
   get "/account/bots", action: :index do ... end    query :room_for_user, ... sql: "..."
@@ -227,7 +229,7 @@ Rails' `ApplicationController` includes concerns (`include Authentication`, `inc
 model's concerns are spelled, `concern :Name do ... end` and `include :Name`:
 
 ```ruby
-# controllers/concerns/authentication.axum.rb
+# app/controllers/concerns/authentication.rbst (autoloaded in trees)
 concern :Authentication do
   before_action :authenticate do
     return redirect_to("/session/new") if current_user.nil?
@@ -235,8 +237,7 @@ concern :Authentication do
   end
 end
 
-# the root file
-use_dsl "controllers/concerns/authentication.axum.rb"
+# app/controllers/application_controller.rbst (or in a flat root: use_dsl "controllers/concerns/authentication.rbst")
 include :Authentication
 ```
 

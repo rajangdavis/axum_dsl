@@ -20,7 +20,8 @@ module AxumDsl
     # `{"columns": [...], "rows": [[...]], "ms": N}` or `{"error": "..."}`. The first line is `{"ready": true, ...}`.
     # A statement runs as its prepared SQL with named binds; one that is not `readonly()` is refused, and the
     # connection is `query_only` besides. A database with migrations still to apply is refused at open.
-    def rust_lines(ir)
+    def rust_lines(ir, pub_items: false)
+      vis = pub_items ? "pub " : ""
       migrations = ir["migrations"]
       queries = ir["queries"].to_a
       pending =
@@ -63,7 +64,7 @@ module AxumDsl
         "}",
         *applied,
         "",
-        "fn db_console(path: Option<String>) -> i32 {",
+        "#{vis}fn db_console(path: Option<String>) -> i32 {",
         "    use std::io::{BufRead, Write};",
         "    let Some(path) = path else {",
         "        eprintln!(\"usage: --console DB_PATH\");",

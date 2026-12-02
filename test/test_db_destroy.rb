@@ -168,8 +168,8 @@ class TestDbDestroy < Minitest::Test
     at = (1..7).map { |i| core.index("prepare_cached(DB_SQL_DESTROY_ROOM_#{i})") }
     refute_includes at, nil
     assert_equal at.sort, at, "prepared and run in the order of the list"
-    assert_equal 6, core.scan("__stmt.execute(rusqlite::named_params! { \":id\": id })?;").size, "six run for their effect"
-    assert_includes core, "let __out = __stmt.execute(rusqlite::named_params! { \":id\": id }).map(|__n| __n as i64);"
+    assert_equal 6, core.scan("__stmt.execute(rusqlite::params![id])?;").size, "six run for their effect"
+    assert_includes core, "let __out = __stmt.execute(rusqlite::params![id]).map(|__n| __n as i64);"
     assert_match(/db_tx\("transaction", move \|__tx\| \{[^}]*query_destroy_room_on\(__tx, [^)]*\)\?/, rs)
     refute_includes rs, "async fn query_destroy_room(", "a destroy has no pooled wrapper: it only runs in a transaction"
   end

@@ -218,16 +218,11 @@ class TestRescue < Minitest::Test
 
   # Campfire, when it is next to this repo: the notice of three actions that write.
   def test_campfire_sample
-    campfire = File.expand_path("../../campfire_axum_dsl/campfire.axum.rb", __dir__)
+    campfire = File.expand_path("../../campfire_axum_dsl/config/application.rbst", __dir__)
     skip "no Campfire next to this repo" unless File.file?(campfire)
 
     AxumDsl::Notify.reset!
-    begin
-      AxumDsl.read(campfire)
-    rescue AxumDsl::CompileError => e
-      skip "the Campfire on disk is not saved with the Rails renames yet" if e.message.match?(/is Rails' `find_signed`|as in Rails \(it ends the chain|will take Rails' meaning|already skips duplicates/)
-      raise
-    end
+    AxumDsl.read(campfire)
     notes = AxumDsl::Notify.notes.select { |n| n.code == "N-RESCUE" }
     ["`POST /join/{join_code}`", "`POST /first_run`", "`POST /rooms/{id}/messages`"].each do |route|
       note = notes.find { |n| n.message.start_with?(route) }

@@ -70,8 +70,8 @@ class TestSignedId < Minitest::Test
         text(json_array(items), content_type: "application/json")
       end
     RB
-    assert_includes main, "::serde_json::json!({"
-    assert_includes main, "format!(\"[{}]\","
+    assert_includes main, "axum_dsl_json_push_str(&mut __j,"
+    assert_includes main, "String::with_capacity(__cap)"
   end
 
   def test_a_signed_global_id_is_the_globalid_verifier

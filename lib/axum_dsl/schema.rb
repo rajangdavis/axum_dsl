@@ -14,11 +14,11 @@ module AxumDsl
   FORMATS = %i[uri email date_time date uuid hostname ipv4 ipv6].freeze
   # The wire formats a signed cookie may use (`cookies format:`, and `format:` on a cookie call): :hmac is the
   # compiler's own, :rails is Rails' classic MessageVerifier value, and :rails7 is the JSON/metadata format a Rails 7/8 app writes. Cookies::FORMATS names the module for each.
-  COOKIE_FORMATS = %i[hmac rails rails7].freeze
+  COOKIE_FORMATS = %i[hmac rails rails7 encrypted].freeze
   # The middleware a top-level `use_layer` names. Each tower-http layer needs its own Cargo feature (see
   # Emit::LAYER_FEATURES); `:fetch_metadata`, `:rate_limit`, `:csrf`, `:private_cache` and `:method_override` are the
   # compiler's own middleware and need none (docs/sessions.md, docs/dsl.md).
-  LAYERS = %i[compression cors timeout trace fetch_metadata rate_limit csrf private_cache rack_defaults front method_override format_extension].freeze
+  LAYERS = %i[compression cors timeout trace fetch_metadata rate_limit csrf private_cache rack_defaults front method_override format_extension force_ssl].freeze
 
   # Types a helper declares for its arguments and result. Lists are spelled out, and a trailing ? means
   # nil-able: string? is "a string or nil".
@@ -43,7 +43,7 @@ module AxumDsl
   # `set :profile, true` makes the service emit a span per phase of every request (docs/cli.md, Profiling).
   SETTINGS = { port: :uint, bind: :str, name: :str, version: :str, public_folder: :str,
                views: :str, locales: :str, layout: :setting, turbo_frame_layout: :setting, listener: :str, log: :setting, rust: :setting,
-               trust_forwarded_for: :bool, merge_query_params: :bool, profile: :bool }.freeze
+               trust_forwarded_for: :bool, merge_query_params: :bool, profile: :bool, workspace: :bool, dev_mail_inbox: :bool }.freeze
 
   SNAKE  = /\A[a-z][a-z0-9_]*\z/
   CAMEL  = /\A[A-Z][A-Za-z0-9]*\z/
@@ -83,8 +83,8 @@ module AxumDsl
   # child (`<as>_type` and `<as>_id` columns); `through:` names another association of the same model.
   ASSOCIATION = {
     in: :model, names: [:name], pos: [:snake],
-    kw: { through: [:snake, false], dependent: [%i[destroy delete_all], false], table: [:snake, false], model: [:model_name, false],
-          foreign_key: [:column, false], as: [:snake, false], default: [:lambda, false] },
+    kw: { through: [:snake, false], dependent: [%i[destroy delete_all nullify restrict_with_error restrict_with_exception], false], table: [:snake, false], model: [:model_name, false],
+          foreign_key: [:column, false], as: [:snake, false], default: [:lambda, false], counter_cache: [:enum_prefix, false] },
     block: nil
   }.freeze
 
@@ -224,8 +224,10 @@ module AxumDsl
                  kw: { origins: [:strs, false], secs: [:uint, false], forwarded: [:bool, false],
                        per: [:uint, false], burst: [:uint, false], path: [:str, false], enabled: [:snake, false], except: [:strs, false],
                        security_headers: [:bool, false], version: [:snake, false], revision: [:snake, false],
-                       etag: [:bool, false], vary_accept: [:bool, false], preload: [:strs, false],
-                       refresh_cookies: [:strs, false], session_cookie: [:str, false], cache_mb: [:uint, false] }, block: nil },
+                       etag: [:bool, false], vary_accept: [:bool, false], preload: [:strs_or_bool, false],
+                       refresh_cookies: [:strs, false], session_cookie: [:str, false], cache_mb: [:uint, false],
+                       hsts_max_age: [:setting, false], subdomains: [:bool, false],
+                       except_paths: [:strs, false], enabled_env: [:str, false] }, block: nil },
     # A RESTful resource: the seven actions, filtered by only:/except:, at "/<name>". Member routes capture :id, so
     # their `:id` is the primary key of the resource's model (the one with `table: :<name>`, or `model:`); the controller names
     # its actions as defs (RB2). `params:`, `description:` and `cache:` take one value for every action or a hash by action.
@@ -408,14 +410,15 @@ module AxumDsl
     # Locales are opt-in: `default_locale :en` names the locale a request without a `locale` query parameter (or with one
     # no file holds) is answered in. Without it the default is :en when a locale file holds it, else the only locale there is.
     default_locale: { in: :top, names: [:locale], pos: [:snake], kw: {}, block: nil },
-    # SQL state (docs/database.md). `database :sqlite, path: "notes.sqlite3", env: "DATABASE_PATH"` names the one
-    # database (the adapter is the first argument, only :sqlite is built; `env:` overrides `path:` at startup),
-    # `migrations "db/migrate"` names the folder of *.sql files applied at startup, `record` declares the row a
-    # query returns (its fields are `field` calls with a scalar type, `optional: true` for a NULL-able column),
-    # and `query`/`execute` declare one statement each: the SQL is the user's text, run as written, with `:name`
-    # placeholders that `args:` declares. A body calls one as `name(arg: value)`.
-    database: { in: :top, names: [:adapter], pos: [:snake], kw: { path: [:str, true], env: [:str, false] }, block: nil },
+    # SQL state (docs/database.md). `database :sqlite, path: "notes.sqlite3", env: "DATABASE_PATH"` or
+    # `database :mysql, url: "mysql://...", env: "DATABASE_URL", pool: 32` names the one database (the adapter is the
+    # first argument; `env:` overrides `path:`/`url:` at startup), `migrations "db/migrate"` names the folder of *.sql
+    # files applied at startup, `record` declares the row a query returns (its fields are `field` calls with a scalar
+    # type, `optional: true` for a NULL-able column), and `query`/`execute` declare one statement each: the SQL is the
+    # user's text with `:name` placeholders that `args:` declares. A body calls one as `name(arg: value)`.
+    database: { in: :top, names: [:adapter], pos: [:snake], kw: { path: [:str, false], url: [:str, false], env: [:str, false], pool: [:uint, false] }, block: nil },
     migrations: { in: :top, names: [:path], pos: [:str], kw: {}, block: nil },
+    schema: { in: :top, names: [:path], pos: [:str], kw: {}, block: nil },
     record: { in: %i[top model], names: [:name], pos: [:camel], kw: {}, block: :decls },
     # `table :rooms do field :id, :i64 ... end` declares a table of the database for the schema registry
     # (Db::Schema); it emits no Rust. It is written where a `record` is, because a model owns its table.
@@ -432,7 +435,7 @@ module AxumDsl
     # level (the same calls a file makes), so it has no context of its own.
     use_dsl: { in: :top, names: [:path], pos: [:str], kw: {}, block: nil },
     fragment: { in: :top, names: [], pos: [], kw: { dsl: [%i[web], false] }, block: :decls },
-    # Tier 2 (SKETCH.md): injected Rust. rust_fn declares the signature of a function that lives in a
+    # Injected Rust: rust_fn declares the signature of a function that lives in a
     # rust_item block, so bodies can call it as rust(:name, args) and be type-checked. Its result takes the
     # helper types, so `returns: :string?` is an Option<String> the body must handle as nil-able.
     rust_crate: { in: :top, names: %i[crate version], pos: %i[str str],
@@ -454,7 +457,16 @@ module AxumDsl
                     returns: [[:string], true], pass: [%i[argv stdin], false], async: [:bool, false] }, block: nil },
     script_fn: { in: :top, names: [:name], pos: [:snake],
                  kw: { interpreter: [:str, true], code: [:str, true], args: [:types, true],
-                       returns: [[:string], true], flag: [:str, false], async: [:bool, false] }, block: nil }
+                       returns: [[:string], true], flag: [:str, false], async: [:bool, false] }, block: nil },
+    # Durable DB-backed (or in-memory fallback) background job declaration (RR5 Solid Batteries).
+    job: { in: :top, names: [:name], pos: [:camel],
+           kw: { args: [:sqlargs, false], queue: [:snake, false], retries: [:uint, false] }, block: :body },
+    # Declarative mailer grouping `email` templates (RR5 Solid Batteries).
+    mailer: { in: :top, names: [:name], pos: [:camel],
+              kw: { from: [:str, true] }, block: :decls },
+    # One email template inside a `mailer` block; body calls `mail(to:, subject:, text:, html:, from:)`.
+    email: { in: :mailer, names: [:name], pos: [:snake],
+             kw: { args: [:sqlargs, false], from: [:str, false] }, block: :body }
   }.freeze
 
   # A name may carry one signature per context: its SIG entry is then an Array of signature hashes whose `in:`

@@ -77,7 +77,13 @@ module AxumDsl
       end
 
       def binary
-        name = File.read(File.join(@out, "Cargo.toml"))[/^\[package\].*?^name\s*=\s*"([^"]+)"/m, 1]
+        manifest = File.read(File.join(@out, "Cargo.toml"))
+        name = manifest[/^\[package\].*?^name\s*=\s*"([^"]+)"/m, 1]
+        if name.nil? && File.file?(app_toml = File.join(@out, "crates", "app", "Cargo.toml"))
+          name = File.read(app_toml)[/^\[package\].*?^name\s*=\s*"([^"]+)"/m, 1]
+        end
+        return nil unless name
+
         profile = @release ? "release" : "debug"
         target = ENV["CARGO_TARGET_DIR"]
         dirs = [File.join(@out, "target")]

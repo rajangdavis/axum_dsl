@@ -2,7 +2,7 @@
 
 The Ruby subset a route body may use, and the helpers it can call.
 
-_See also: [README](../README.md), [Views](views.md)._
+_See also: [Ruby* language guide](ruby-star.md), [Getting started](getting-started.md), [Namespaces](namespaces.md), [README](../README.md), [Views](views.md)._
 
 ## What a route body may contain
 

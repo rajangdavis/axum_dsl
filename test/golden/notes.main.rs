@@ -75,11 +75,16 @@ impl Note {
     fn from_row(__r: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
         Ok(Note { id: __r.get("id")?, body: __r.get("body")?, created_at: __r.get("created_at")?, tag: __r.get("tag")? })
     }
+    #[allow(dead_code)]
+    fn from_row_pos(__r: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
+        Ok(Note { id: __r.get(0)?, body: __r.get(1)?, created_at: __r.get(2)?, tag: __r.get(3)? })
+    }
 }
 
 // the database (database :sqlite): the writer and reader threads, the startup checks and the statements below are written by the compiler
 // DB_WRITES says, per DB_STATEMENTS entry, whether the statement writes (sqlite3_stmt_readonly, so a RETURNING write counts).
 static DB_WRITES: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();
+static DB_POS_MATCH: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();
 
 // Every write (a statement DB_WRITES marks, and every transaction) is a boxed closure sent to ONE writer thread that owns
 // one connection and runs them in arrival order, back to back, as once-campfire-rust/crates/db/src/database.rs does:
@@ -159,6 +164,7 @@ async fn db_write<T: Send + 'static>(
     let job: DbWrite = Box::new(move |__c| {
         let __out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(__c)));
         let _ = tx.send(__out);
+        db_after_write_checkpoint(__c);
     });
     let Some(writer) = DB_WRITER.get() else {
         return Err(AppError::Other(format!("{kind} `{name}`: the database writer is gone")));
@@ -193,9 +199,7 @@ async fn db_run<T: Send + 'static>(
         };
     }
     db_write("query", name, move |__c| {
-        let __out = work(__c)?;
-        db_after_write(__c);
-        Ok::<T, rusqlite::Error>(__out)
+        work(__c)
     })
     .await
 }
@@ -236,8 +240,11 @@ async fn db_open() -> Result<(), String> {
         .name("db-checkpointer".into())
         .spawn(move || {
             while __woken.recv().is_ok() {
+                if DB_RESTART_WANTED.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
                 let _running = DB_CHECKPOINT_RUNNING.lock().unwrap_or_else(|p| p.into_inner());
-                db_checkpoint(&__checkpointer, "PASSIVE");
+                let _ = db_checkpoint(&__checkpointer, "PASSIVE");
             }
         })
         .map_err(|e| format!("database {path}: cannot start the checkpointer: {e}"))?;
@@ -288,10 +295,13 @@ fn db_connection_setup(__c: &mut rusqlite::Connection) -> Result<(), String> {
 // plans/perf-attribution.md): the WAL hook below replaces SQLite's auto-checkpoint and only notes the WAL size.
 const DB_AUTOCHECKPOINT_PAGES: i32 = 1000;
 const DB_WAL_LIMIT_PAGES: i32 = 10_000;
+const DB_WAL_HARD_LIMIT_PAGES: i32 = 16_000;
 static DB_WAL_PAGES: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static DB_WOKEN_AT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static DB_RESTART_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DB_RESTART_BACKOFF_UNTIL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static DB_WAKE: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>> = std::sync::OnceLock::new();
-// Held while the checkpointer runs, so a RESTART waits for it rather than being refused.
+// Held while a checkpoint runs; RESTART uses try_lock below the hard limit and blocks only at the hard limit.
 static DB_CHECKPOINT_RUNNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // SQLite calls this only for a commit that wrote frames, so a write that changed nothing (an UPDATE whose
@@ -301,17 +311,37 @@ fn db_note_wal_size(_: &mut rusqlite::hooks::Wal, pages: std::os::raw::c_int) ->
     Ok(())
 }
 
-// After a write on `__c`: note the commit for the response cache (once, syncing the observer), wake the checkpointer
-// per 1,000 pages the WAL grew, and RESTART it past 10,000.
-fn db_after_write(__c: &rusqlite::Connection) {
+// After a write on `__c` has already replied to its caller: wake the checkpointer per 1,000 pages below the
+// soft limit (stopping 1,000 pages short of RESTART), try a non-blocking RESTART past 10,000 (backing off on
+// busy), and block for RESTART only at the 16,000-page hard limit.
+fn db_after_write_checkpoint(__c: &rusqlite::Connection) {
     let pages = DB_WAL_PAGES.swap(0, std::sync::atomic::Ordering::Relaxed);
     if pages == 0 {
         return;
     }
     if pages >= DB_WAL_LIMIT_PAGES {
-        let _running = DB_CHECKPOINT_RUNNING.lock().unwrap_or_else(|p| p.into_inner());
-        db_checkpoint(__c, "RESTART");
+        if pages < DB_WAL_HARD_LIMIT_PAGES && pages < DB_RESTART_BACKOFF_UNTIL.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        DB_RESTART_WANTED.store(true, std::sync::atomic::Ordering::Release);
+        let guard = if pages >= DB_WAL_HARD_LIMIT_PAGES {
+            Some(DB_CHECKPOINT_RUNNING.lock().unwrap_or_else(|p| p.into_inner()))
+        } else {
+            DB_CHECKPOINT_RUNNING.try_lock().ok()
+        };
+        if let Some(_running) = guard {
+            let ok = db_checkpoint(__c, "RESTART");
+            DB_RESTART_WANTED.store(false, std::sync::atomic::Ordering::Release);
+            if ok {
+                DB_WOKEN_AT.store(0, std::sync::atomic::Ordering::Relaxed);
+                DB_RESTART_BACKOFF_UNTIL.store(0, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                DB_RESTART_BACKOFF_UNTIL.store(pages.saturating_add(DB_AUTOCHECKPOINT_PAGES), std::sync::atomic::Ordering::Relaxed);
+            }
+        }
     } else {
+        DB_RESTART_WANTED.store(false, std::sync::atomic::Ordering::Release);
+        DB_RESTART_BACKOFF_UNTIL.store(0, std::sync::atomic::Ordering::Relaxed);
         let woken_at = DB_WOKEN_AT.load(std::sync::atomic::Ordering::Relaxed);
         if pages < woken_at {
             DB_WOKEN_AT.store(0, std::sync::atomic::Ordering::Relaxed); // the WAL restarted
@@ -325,11 +355,17 @@ fn db_after_write(__c: &rusqlite::Connection) {
 }
 
 // A checkpoint that could not finish is reported in the `busy` column, not as an error.
-fn db_checkpoint(__c: &rusqlite::Connection, mode: &str) {
+fn db_checkpoint(__c: &rusqlite::Connection, mode: &str) -> bool {
     match __c.query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |__r| __r.get::<_, i64>(0)) {
-        Ok(0) => {}
-        Ok(_) => eprintln!("database: WAL checkpoint {mode} could not finish"),
-        Err(e) => eprintln!("database: WAL checkpoint {mode} failed: {e}"),
+        Ok(0) => true,
+        Ok(_) => {
+            eprintln!("database: WAL checkpoint {mode} could not finish");
+            false
+        }
+        Err(e) => {
+            eprintln!("database: WAL checkpoint {mode} failed: {e}");
+            false
+        }
     }
 }
 
@@ -362,9 +398,11 @@ fn db_startup(__c: &mut rusqlite::Connection) -> Result<(), String> {
         __tx.commit().map_err(|e| format!("migration {__file}: {e}"))?;
     }
     let mut __writes = Vec::with_capacity(DB_STATEMENTS.len());
+    let mut __pos_match = Vec::with_capacity(DB_STATEMENTS.len());
     for &(__name, __at, __sql, __check, __fields) in DB_STATEMENTS {
         let __stmt = __c.prepare(__sql).map_err(|e| format!("{__at}: query `{__name}`: {e}"))?;
         __writes.push(!__stmt.readonly());
+        let mut __exact = false;
         match __check {
             1 if __stmt.column_count() == 0 => {
                 return Err(format!("{__at}: query `{__name}` returns no columns, but it is declared to return a single value"));
@@ -372,11 +410,14 @@ fn db_startup(__c: &mut rusqlite::Connection) -> Result<(), String> {
             2 => {
                 let __got: Vec<String> = __stmt.column_names().into_iter().map(|__n| __n.to_string()).collect();
                 db_columns(__at, __name, &__got, __fields)?;
+                __exact = __got.len() == __fields.len() && __got.iter().zip(__fields.iter()).all(|(__g, __f)| __g == __f);
             }
             _ => {}
         }
+        __pos_match.push(__exact);
     }
     let _ = DB_WRITES.set(__writes);
+    let _ = DB_POS_MATCH.set(__pos_match);
     Ok(())
 }
 
@@ -553,7 +594,7 @@ const DB_SQL_ADD_NOTE: &str = "INSERT INTO notes (body, created_at) VALUES (:bod
 
 fn query_add_note_on(__c: &rusqlite::Connection, body: String) -> rusqlite::Result<i64> {
     let mut __stmt = __c.prepare_cached(DB_SQL_ADD_NOTE)?;
-    let __out = __stmt.query_row(rusqlite::named_params! { ":body": body }, |__r| __r.get::<_, i64>(0));
+    let __out = __stmt.query_row(rusqlite::params![body], |__r| __r.get::<_, i64>(0));
     __out
 }
 
@@ -566,7 +607,7 @@ const DB_SQL_DELETE_NOTE: &str = "DELETE FROM notes WHERE id = :id";
 
 fn query_delete_note_on(__c: &rusqlite::Connection, id: i64) -> rusqlite::Result<i64> {
     let mut __stmt = __c.prepare_cached(DB_SQL_DELETE_NOTE)?;
-    let __out = __stmt.execute(rusqlite::named_params! { ":id": id }).map(|__n| __n as i64);
+    let __out = __stmt.execute(rusqlite::params![id]).map(|__n| __n as i64);
     __out
 }
 
@@ -579,7 +620,8 @@ const DB_SQL_FIND_NOTE: &str = "SELECT id, body, created_at, tag FROM notes WHER
 
 fn query_find_note_on(__c: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<Note>> {
     let mut __stmt = __c.prepare_cached(DB_SQL_FIND_NOTE)?;
-    let __out = rusqlite::OptionalExtension::optional(__stmt.query_row(rusqlite::named_params! { ":id": id }, Note::from_row));
+    let __mapper = if DB_POS_MATCH.get().is_some_and(|__m| __m[2]) { Note::from_row_pos } else { Note::from_row };
+    let __out = rusqlite::OptionalExtension::optional(__stmt.query_row(rusqlite::params![id], __mapper));
     __out
 }
 
@@ -592,7 +634,8 @@ const DB_SQL_RECENT_NOTES: &str = "SELECT id, body, created_at, tag FROM notes O
 
 fn query_recent_notes_on(__c: &rusqlite::Connection, limit: i64) -> rusqlite::Result<Vec<Note>> {
     let mut __stmt = __c.prepare_cached(DB_SQL_RECENT_NOTES)?;
-    let __rows = __stmt.query_map(rusqlite::named_params! { ":limit": limit }, Note::from_row)?;
+    let __mapper = if DB_POS_MATCH.get().is_some_and(|__m| __m[3]) { Note::from_row_pos } else { Note::from_row };
+    let __rows = __stmt.query_map(rusqlite::params![limit], __mapper)?;
     let __out = __rows.collect::<rusqlite::Result<Vec<Note>>>();
     __out
 }

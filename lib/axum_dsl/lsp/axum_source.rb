@@ -90,7 +90,14 @@ module AxumDsl
         helper && helper["body"]["raises"].to_h.keys
       end
 
-      def migration_sql(ir) = ir && ir["migrations"] && ir["migrations"]["files"].map { |f| f["sql"] }.join("\n")
+      def migration_sql(ir)
+        return nil unless ir
+
+        parts = []
+        parts << ir["schema_sql"] if ir["schema_sql"] && !ir["schema_sql"].empty?
+        parts.concat(ir["migrations"]["files"].map { |f| f["sql"] }) if ir["migrations"]
+        parts.empty? ? nil : parts.join("\n")
+      end
 
       def args_text(args)
         pairs = args.to_a

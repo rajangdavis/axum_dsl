@@ -498,7 +498,7 @@ class TestDbModels < Minitest::Test
   end
 
   def test_a_dependent_is_destroy_or_delete_all
-    refused(TABLES + %(model :Room, table: :rooms do\n  has_many :messages, dependent: :nullify\nend\n), "`:nullify` is not one of :destroy :delete_all")
+    refused(TABLES + %(model :Room, table: :rooms do\n  has_many :messages, dependent: :bogus\nend\n), "`:bogus` is not one of :destroy :delete_all :nullify :restrict_with_error :restrict_with_exception")
   end
 
   def test_an_unknown_association_keyword_is_refused_with_the_allowed_ones

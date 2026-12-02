@@ -121,7 +121,7 @@ class TestRackDefaults < Minitest::Test
         "ok"
       end
     RB
-    assert_includes main, 'full_page = head.trim_start().starts_with("<!doctype html");'
+    assert_includes main, 'full_page = head.len() >= 14 && head[..14].eq_ignore_ascii_case(b"<!doctype html");'
     refute_includes main, 'starts_with("<html")'
     assert_includes main, 'if full_page && !headers.contains_key(header::LINK) {'
   end

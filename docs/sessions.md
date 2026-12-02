@@ -122,9 +122,18 @@ forms the payload must be a UTF-8 `String`: a Rails signed cookie holding an Int
 US-ASCII/ASCII-8BIT String reads as absent. Neither form is encrypted; `:rails7` reads only a JSON String
 and enforces a non-null metadata `exp`, which the signature protects.
 
+- `:encrypted` (`encrypted: true` or `format: :encrypted`) is authenticated encryption with AES-256-GCM:
+  `<base64url(nonce_12)>.<base64url(ciphertext_plus_tag)>`, no padding. The 32-byte key is derived once via
+  PBKDF2-HMAC-SHA256 (`secret`, salt `"authenticated encrypted cookie"`, 1000 iterations) and cached in
+  `OnceLock`; each write generates a fresh 12-byte OS-random nonce via `rand`, and the cookie name is bound
+  as Associated Authenticated Data (AAD) so an encrypted cookie cannot be transplanted to another cookie
+  name. Tampered ciphertext, wrong key, wrong cookie name, malformed base64, or a truncated payload all read
+  as absent (`None`) without panicking.
+
 The cookie header is parsed by the emitted code (no cookie crate). The crates are `hmac` 0.12, `sha2` 0.10 and
 `base64` 0.22 for `:hmac`; `hmac` 0.12, `sha1` 0.10, `pbkdf2` 0.12 and `base64` 0.22 for `:rails`; `hmac`
-0.12, `sha1` 0.10, `sha2` 0.10, `pbkdf2` 0.12 and `base64` 0.22 for `:rails7`; and none for a service that
+0.12, `sha1` 0.10, `sha2` 0.10, `pbkdf2` 0.12 and `base64` 0.22 for `:rails7`; `aes-gcm` 0.11, `hmac` 0.12,
+`sha2` 0.10, `pbkdf2` 0.12, `base64` 0.22 and `rand` 0.9 for `:encrypted`; and none for a service that
 only reads or writes plain cookies. They are added only when a body uses them.
 
 ## Rails signed IDs
@@ -381,6 +390,22 @@ The emitter places `:fetch_metadata` outside `:csrf` for exactly that order.
   with percent-escapes is decoded as a form value, so an encoder's `%2D` still matches.
 
 
+## `use_layer :force_ssl`
+
+`use_layer :force_ssl` mirrors Rails' `config.force_ssl` (`ActionDispatch::SSL`) with zero extra crates:
+
+- Detects HTTPS via `X-Forwarded-Proto: https` (first comma-separated hop), `X-Forwarded-Ssl: on`, or an
+  `https` request URI scheme.
+- Redirects plain HTTP GET/HEAD requests with `301 Moved Permanently` and non-GET/HEAD writes with
+  `308 Permanent Redirect` to `https://<Host><path_and_query>`. Missing or unsafe `Host` headers are refused
+  with `400 Bad Request`.
+- Adds `Strict-Transport-Security` on HTTPS responses (`max-age=63072000; includeSubDomains` by default,
+  2 years). Options: `hsts_max_age:` (seconds, or `false` to omit HSTS), `subdomains:` (default `true`),
+  `preload:` (default `false`), `except_paths:` (default `["/up"]` so container healthchecks on plain HTTP
+  always pass), and `enabled_env:` (default `"FORCE_SSL"`).
+- Runtime toggle: enabled by default when declared; setting `FORCE_SSL=0` or `FORCE_SSL=false` disables it
+  for local development without recompiling.
+
 ## `set :rust, :none`
 
 A strict mode: the file takes no Rust of its own. The compiler refuses, at the line, everything that injects
@@ -393,7 +418,8 @@ The setting may be written after the declaration it refuses. Without it nothing 
 - Rails' encrypted cookies. A signed cookie's metadata expiry is enforced for `:rails7`, not refused:
   `permanent: true`/`max_age:` write the signed ISO8601 `exp`. `:rails` still has no metadata at all, so a value
   written for it carries no purpose or expiry.
-- Encrypted cookies. A cookie is signed unless `signed: false`, and none is encrypted.
+- Rails' `ActiveSupport::MessageEncryptor` wire envelope (use `format: :encrypted` / `encrypted: true` for
+  `axum_dsl`'s AES-256-GCM encrypted cookies).
 - Session expiry and cleanup, "remember me" lifetimes beyond `permanent:` and `max_age:`, and password rules: a
   session is a row the app's own SQL manages.
 - Proving at compile time that a `required:` filter really stops every nil case: the compiler checks only that

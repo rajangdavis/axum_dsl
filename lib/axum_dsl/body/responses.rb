@@ -78,6 +78,7 @@ module AxumDsl
       when :head then head_response(node, args, env)
       when :render then render_response(node, args, env)
       when :send_file then send_file_response(node, args, env)
+      when :send_data then send_data_response(node, args, env)
       end
     end
 
@@ -405,6 +406,40 @@ module AxumDsl
       [code.strip, :response, false]
     end
 
+    # `send_data(data, content_type:, filename:, disposition:, status:)`: response helper for in-memory
+    # strings/exports (CSV, JSON downloads, generated payloads). Emits `axum_dsl_send_data` (zero extra crates).
+    def send_data_response(node, args, env)
+      given = { disposition: nil, filename: nil }
+      args, status, content_type = response_args(node, "send_data", args, given)
+      disposition = given[:disposition]
+      if disposition
+        unless disposition.is_a?(Prism::SymbolNode) && SendFile::DISPOSITIONS.include?(disposition.unescaped)
+          bad(disposition, "send_data's disposition: is :inline or :attachment")
+        end
+        disposition = disposition.unescaped
+      end
+      filename_expr = nil
+      if given[:filename]
+        fv = expr(given[:filename], env)
+        bad(given[:filename], "send_data's filename: must be a string, got #{TypeNames.display(fv[1])}") unless %i[str string].include?(fv[1])
+        filename_expr = fv[1] == :str ? fv[0] : "&#{wrap(fv)}"
+      end
+      bad(node, "send_data takes exactly one data string") unless args.size == 1
+      v = expr(args[0], env)
+      bad(args[0], "send_data takes a string, got #{TypeNames.display(v[1])}") unless %i[str string].include?(v[1])
+      (@flags["builtins"] ||= {})["send_data"] = true
+      data_expr = v[1] == :str ? v[0] : "#{wrap(v)}.as_str()"
+      content_type_expr = content_type || '"application/octet-stream"'
+      status_expr = status || "::axum::http::StatusCode::OK"
+      [SendFile.send_data_call(
+        data_expr: data_expr,
+        content_type_expr: content_type_expr,
+        disposition: disposition,
+        filename_expr: filename_expr,
+        status_expr: status_expr
+      ), :response, false]
+    end
+
     # Rails' redirect_to answers with an empty body that is still text/html.
     REDIRECT_CONTENT_TYPE = "__redirect.headers_mut().insert(::axum::http::header::CONTENT_TYPE, ::axum::http::HeaderValue::from_static(\"text/html; charset=utf-8\"));"
 
@@ -413,14 +448,40 @@ module AxumDsl
     # in the source: a string literal, or a literal with only numbers, bools or a url_encode(...) call
     # interpolated. The value is still the body's own :response and can be returned.
     def redirect_response(node, args, env)
-      args, status, flash = redirect_args(node, args)
-      r = location_redirect(node, args, status, env)
+      args, status, flash, allow_other_host = redirect_args(node, args)
+      r = location_redirect(node, args, status, env, allow_other_host: allow_other_host)
       flash ? flash_redirect(node, flash, r) : r
     end
 
-    def location_redirect(node, args, status, env)
+    def location_redirect(node, args, status, env, allow_other_host: nil)
       bad(node, "redirect takes exactly one path") unless args.size == 1
       arg = args[0]
+      unless allow_other_host.nil?
+        v = expr(arg, env)
+        bad(arg, "a redirect path must be a string, got #{TypeNames.display(v[1])}") unless %i[str string].include?(v[1])
+        (@flags["builtins"] ||= {})["safe_redirect"] = true
+        raises!(:runtime, "redirect_to (line #{node.location.start_line})")
+        code = status || "::axum::http::StatusCode::FOUND"
+        target_val = v[1] == :str ? v[0] : "&#{wrap(v)}"
+        checked = try_op("axum_dsl_safe_redirect(__target_raw, #{allow_other_host})")
+        if REQUEST_KINDS.include?(@kind) && !@helper
+          (@flags["builtins"] ||= {})["request_base_url"] = true
+          need(:headers)
+          loc_hdr = try_op("::axum::http::HeaderValue::from_str(&__location).map_err(|_| AppError::Runtime(\"UnsafeRedirectError: redirect target is not a valid Location header\".to_string()))")
+          return ["{ let __target_owned = #{target_val}.to_string(); let __target_raw: &str = &__target_owned; " \
+                  "let __target = #{checked}; " \
+                  "let mut __redirect = #{INTO}((#{code}, ())); " \
+                  "let __location = if __target.starts_with('/') { format!(\"{}{}\", axum_dsl_request_base_url(&__headers), __target) } else { __target.to_string() }; " \
+                  "__redirect.headers_mut().insert(::axum::http::header::LOCATION, #{loc_hdr}); " \
+                  "#{REDIRECT_CONTENT_TYPE} __redirect }", :response, false]
+        end
+        loc_hdr = try_op("::axum::http::HeaderValue::from_str(__target).map_err(|_| AppError::Runtime(\"UnsafeRedirectError: redirect target is not a valid Location header\".to_string()))")
+        return ["{ let __target_owned = #{target_val}.to_string(); let __target_raw: &str = &__target_owned; " \
+                "let __target = #{checked}; " \
+                "let mut __redirect = #{INTO}((#{code}, ())); " \
+                "__redirect.headers_mut().insert(::axum::http::header::LOCATION, #{loc_hdr}); " \
+                "#{REDIRECT_CONTENT_TYPE} __redirect }", :response, false]
+      end
       v = expr(arg, env, header: true)
       bad(arg, "a redirect path must be a string, got #{TypeNames.display(v[1])}") unless %i[str string].include?(v[1])
       unless arg.is_a?(Prism::StringNode) || arg.is_a?(Prism::InterpolatedStringNode)
@@ -491,18 +552,25 @@ module AxumDsl
     def redirect_args(node, args)
       rest = args.dup
       hash = rest.last.is_a?(Prism::KeywordHashNode) ? rest.pop : nil
-      return [rest, nil, nil] unless hash
+      return [rest, nil, nil, nil] unless hash
 
       allowed = REDIRECT_STATUSES.join(', ')
       status = nil
       flash = nil
+      allow_other_host = nil
       hash.elements.each do |el|
         unless el.is_a?(Prism::AssocNode) && el.key.is_a?(Prism::SymbolNode)
           bad(el, "unsupported #{nodename(el)} in redirect (write `status: 302`)")
         end
         key = el.key.unescaped.to_sym
-        unless %i[status notice alert].include?(key)
-          bad(el, "unknown keyword `#{key}:` for redirect (allowed: status, notice, alert)", word: key, from: %i[status notice alert])
+        unless %i[status notice alert allow_other_host].include?(key)
+          bad(el, "unknown keyword `#{key}:` for redirect (allowed: status, notice, alert, allow_other_host)", word: key, from: %i[status notice alert allow_other_host])
+        end
+        if key == :allow_other_host
+          bad(el, "duplicate keyword `allow_other_host:`") unless allow_other_host.nil?
+          bad(el.value, "redirect `allow_other_host:` is true or false, written out") unless el.value.is_a?(Prism::TrueNode) || el.value.is_a?(Prism::FalseNode)
+          allow_other_host = el.value.is_a?(Prism::TrueNode)
+          next
         end
         if key != :status # Rails' redirect_to ..., notice: / alert:, one message of the `flash` declaration
           bad(el, "a redirect carries one flash message; give `notice:` or `alert:`") if flash
@@ -522,7 +590,7 @@ module AxumDsl
         status = "::axum::http::StatusCode::from_u16(#{arg.value}).unwrap()"
         helper_status(arg, "redirect")
       end
-      [rest, status, flash]
+      [rest, status, flash, allow_other_host]
     end
 
     # ---- flash: Rails' flash on a plain cookie (docs/sessions.md, "Flash") ------------------------------------------
@@ -870,11 +938,72 @@ module AxumDsl
       bad(node, "etag takes one string value, such as `etag(\"\\\"v1\\\"\")`") unless args.size == 1
       bad(node, "`etag(...)` is a statement of a route body") unless @kind == :route
       bad(node, "a body sets `etag(...)` once") if @etag
+      bad(node, "a body cannot combine `etag(...)` and `fresh_when(...)`") if @fresh_when
       v = expr(args[0], env)
       bad(args[0], "etag's value is a string, got #{TypeNames.display(v[1])}") unless %i[str string].include?(v[1])
       @etag = "#{v[0]}.to_string()"
       need(:headers)
       []
+    end
+
+    def freshness_args(node, args, env, what)
+      unless args.size == 1 && args[0].is_a?(Prism::KeywordHashNode)
+        bad(node, "#{what} takes keyword arguments: `#{what}(etag: ..., last_modified: ...)`")
+      end
+      etag_expr = nil
+      lm_expr = nil
+      seen = {}
+      args[0].elements.each do |el|
+        unless el.is_a?(Prism::AssocNode) && el.key.is_a?(Prism::SymbolNode)
+          bad(el, "unsupported #{nodename(el)} in #{what}")
+        end
+        key = el.key.unescaped.to_sym
+        unless %i[etag last_modified].include?(key)
+          bad(el, "unknown keyword `#{key}:` for #{what} (allowed: etag, last_modified)", word: key, from: %i[etag last_modified])
+        end
+        bad(el, "duplicate keyword `#{key}:`") if seen[key]
+        seen[key] = true
+        v = expr(el.value, env)
+        if key == :etag
+          case v[1]
+          when :str then etag_expr = "Some(#{v[0]}.to_string())"
+          when :string then etag_expr = "Some(#{wrap(v)}.clone())"
+          when :ostr then etag_expr = "(#{v[0]}).clone()"
+          when :nil then etag_expr = "None::<String>"
+          else bad(el.value, "#{what} `etag:` must be a string (or nil), got #{TypeNames.display(v[1])}")
+          end
+        else
+          case v[1]
+          when :int, :i64 then lm_expr = "Some(#{v[0]})"
+          when :i32 then lm_expr = "Some(#{wrap(v)} as i64)"
+          when :oi64 then lm_expr = "(#{v[0]})"
+          when :oi32 then lm_expr = "(#{v[0]}).map(|__v| __v as i64)"
+          when :nil then lm_expr = "None::<i64>"
+          else bad(el.value, "#{what} `last_modified:` must be a Unix timestamp integer (or nil), got #{TypeNames.display(v[1])}")
+          end
+        end
+      end
+      bad(node, "#{what} needs at least one of `etag:` or `last_modified:`") if seen.empty?
+      [etag_expr || "None::<String>", lm_expr || "None::<i64>"]
+    end
+
+    def fresh_when_stmt(node, args, env)
+      bad(node, "`fresh_when(...)` is a statement of a route body") unless @kind == :route
+      bad(node, "a body sets `fresh_when(...)` once") if @fresh_when
+      bad(node, "a body cannot combine `fresh_when(...)` and `etag(...)`") if @etag
+      etag_expr, lm_expr = freshness_args(node, args, env, "fresh_when")
+      @fresh_when = { "etag" => etag_expr, "last_modified" => lm_expr }
+      (@flags["builtins"] ||= {})["fresh_when"] = true
+      need(:headers, :method)
+      []
+    end
+
+    def stale_call(node, args, env)
+      request_only!(node, "stale?")
+      etag_expr, lm_expr = freshness_args(node, args, env, "stale?")
+      (@flags["builtins"] ||= {})["stale?"] = true
+      need(:headers, :method)
+      ["{ let __stale_etag: Option<String> = #{etag_expr}; let __stale_lm: Option<i64> = #{lm_expr}; axum_dsl_stale(&__method, &__headers, __stale_etag.as_deref(), __stale_lm) }", :bool, false]
     end
 
     # `status(201)` / `status(:created)` as a statement: the status of the response this body returns. It travels
@@ -981,7 +1110,7 @@ module AxumDsl
     # which only a statement position allows and only a response body may write?
     def route_stmt?(node, name = nil)
       @route && node.is_a?(Prism::CallNode) && node.receiver.nil? && node.block.nil? &&
-        (name ? node.name == name : %i[status content_type headers etag].include?(node.name))
+        (name ? node.name == name : %i[status content_type headers etag fresh_when].include?(node.name))
     end
 
     # The arguments of a call node, or none.

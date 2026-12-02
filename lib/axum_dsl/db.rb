@@ -2,7 +2,9 @@
 
 require_relative "db/sql"
 require_relative "db/sqlite"
+require_relative "db/mysql"
 require_relative "db/schema"
+require_relative "db/schema_rb"
 require_relative "db/unique"
 require_relative "db/models"
 require_relative "db/rel"
@@ -20,8 +22,8 @@ module AxumDsl
     # String (docs/database.md, "Time fields"). A query argument or a scalar result is a SCALARS type only.
     COLUMNS = (SCALARS + %w[time]).freeze
 
-    # database's first argument => the module that emits for it. Only :sqlite is built.
-    ADAPTERS = { "sqlite" => Sqlite }.freeze
+    # database's first argument => the module that emits for it.
+    ADAPTERS = { "sqlite" => Sqlite, "mysql" => Mysql }.freeze
 
     module_function
 

@@ -30,6 +30,10 @@ module AxumDsl
       const AXUM_DSL_SANITIZED_MAX: usize = 8 << 20;
 
       fn axum_dsl_sanitize_into(buf: &mut String, html: &str) {
+          if !html.bytes().any(|b| (b < 0x20 && b != b'\n' && b != b'\t') || b >= 0x7f || matches!(b, b'<' | b'>' | b'&')) {
+              buf.push_str(html);
+              return;
+          }
           let cacheable = html.len() <= 64 << 10;
           if cacheable {
               let cache = AXUM_DSL_SANITIZED.read().unwrap_or_else(|p| p.into_inner());
@@ -110,6 +114,19 @@ module AxumDsl
           }
 
           fn clean_into(&self, buf: &mut String, html: &str, host: &str, mentions: &[AxumDslMention]) {
+              // Fast-path: pure ASCII plain text without HTML syntax, sounds, or autolink triggers
+              // passes through unchanged without touching ammonia, autolink, or the global cache RwLock.
+              let bytes = html.as_bytes();
+              if !bytes.iter().any(|&b| (b < 0x20 && b != b'\n' && b != b'\t') || b >= 0x7f || matches!(b, b'<' | b'>' | b'&'))
+                  && (self.sounds.is_none() || !html.contains("/play "))
+                  && (self.autolink.is_none()
+                      || (!bytes.contains(&b'@')
+                          && !html.contains("://")
+                          && !bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"www."))))
+              {
+                  buf.push_str(html);
+                  return;
+              }
               // A body holding an attachment is drawn for the request host, so it is not memoized by its text alone.
               let drawn = self.attachments.is_some() && html.contains("<action-text-attachment");
               let cacheable = html.len() <= 64 << 10 && !drawn;
@@ -157,6 +174,17 @@ module AxumDsl
       ];
 
       fn axum_dsl_autolink(html: &str, target: &str) -> String {
+          let has_at = html.as_bytes().contains(&b'@');
+          let has_url = html.contains("://") || html.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"www."));
+          if !has_at && !has_url {
+              return html.to_owned();
+          }
+          if !has_url {
+              return axum_dsl_autolink_emails(html, target);
+          }
+          if !has_at {
+              return axum_dsl_autolink_urls(html, target);
+          }
           axum_dsl_autolink_urls(&axum_dsl_autolink_emails(html, target), target)
       }
 
@@ -1142,8 +1170,8 @@ module AxumDsl
       [*renderers.fetch("fns", []).flat_map { |f| f.lines.map(&:chomp) + [""] }, *extras.flat_map { |e| e.lines.map(&:chomp) }, *lines]
     end
 
-    # The helpers, followed by a blank line, or nothing at all.
-    def items(ir)
+    # App-independent sanitizer runtime items (used by crates/runtime in workspace mode).
+    def runtime_items(ir)
       lines = []
       lines.push("// Action Text attachable sgids: written by the compiler", *ATTACHABLE_RUNTIME.lines.map(&:chomp), "") if attachable?(ir)
       if plain_text?(ir)
@@ -1165,10 +1193,21 @@ module AxumDsl
         lines.push(*SOUND_RUNTIME.lines.map(&:chomp), "") if sounds?(ir)
         lines.push(*ATTACHMENT_RUNTIME.lines.map(&:chomp), "") if attachments?(ir)
         lines.push("// `{{ x|editable :profile }}` (RichTextHelper#editable_body, Lexxy render_custom_attachments_in): written by the compiler", *EDITABLE_RUNTIME.lines.map(&:chomp), "") if editable?(ir)
-        renderers = ir["sanitize_renderers"] || {}
-        lines.push(*profiles(ir).flat_map { |p| profile_lines(p, renderers[p["name"]], editable: ir["editable_profiles"].to_a.include?(p["name"])) })
       end
       lines
+    end
+
+    # Declared sanitizer profiles and their app-level view partial renderers (used by crates/app in workspace mode).
+    def profile_items(ir)
+      return [] unless used?(ir) && !profiles(ir).empty?
+
+      renderers = ir["sanitize_renderers"] || {}
+      profiles(ir).flat_map { |p| profile_lines(p, renderers[p["name"]], editable: ir["editable_profiles"].to_a.include?(p["name"])) }
+    end
+
+    # The helpers, followed by a blank line, or nothing at all.
+    def items(ir)
+      runtime_items(ir) + profile_items(ir)
     end
   end
 end

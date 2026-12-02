@@ -163,9 +163,9 @@ module AxumDsl
         out << "            Ok(bytes) => bytes,"
         out << "            Err(_) => return ::axum::response::Response::builder().status(StatusCode::INTERNAL_SERVER_ERROR).body(::axum::body::Body::empty()).unwrap(),"
         out << "        };"
-        out << "        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(32)]).to_ascii_lowercase();"
+        out << "        let head = bytes[..bytes.len().min(32)].trim_ascii_start();"
         # Only the application layout starts with a doctype; turbo-rails' frame layout (`<html><head>`) gets no Link.
-        out << "        full_page = head.trim_start().starts_with(\"<!doctype html\");"
+        out << "        full_page = head.len() >= 14 && head[..14].eq_ignore_ascii_case(b\"<!doctype html\");"
         if e["etag"]
           # Rack::ETag is a middleware a Live response (ActionController::Live) never goes through: the marker, still on the
           # response here, keeps the digest off it; a route's own `etag(...)` is its stale? and still answers 304.

@@ -21,16 +21,16 @@ module AxumDsl
     # { "shape" => "scalar", "type" =>, "nilable" => }), nil for an execute. `args` maps each declared argument to
     # its type name.
     class Chain
-      STEPS = %w[where where_exists where_not_exists or joins left_joins select order limit last offset distinct].freeze
-      CONDITIONS = %w[where where_exists where_not_exists].freeze
-      READS = %w[count exists? pick].freeze
-      WRITES = %w[touch_all delete_all update update_all destroy becomes!].freeze
+      STEPS = %w[where where_exists where_not_exists or joins left_joins includes select order limit last offset distinct none].freeze
+      CONDITIONS = %w[where where_exists where_not_exists none].freeze
+      READS = %w[count exists? pick sum average minimum maximum pluck ids find_or_create_by].freeze
+      WRITES = %w[touch_all delete_all update update_all destroy becomes! increment! decrement!].freeze
       TERMINALS = (READS + WRITES + %w[insert insert! insert_from]).freeze
       # The names an end of the chain had before they took Rails' own, so the old one is refused with the new one.
       RENAMED = { "exists" => "exists?", "delete" => "delete_all", "touch" => "touch_all", "where_not" => "where.not" }.freeze
       COMPARISONS = { "gt" => ">", "gte" => ">=", "lt" => "<", "lte" => "<=", "like" => "LIKE" }.freeze
 
-      def initialize(model:, models:, schema:, args:, label:, kind:, bad:, used: {}, locals: {})
+      def initialize(model:, models:, schema:, args:, label:, kind:, bad:, used: {}, locals: {}, dialect: :sqlite, inline: false)
         @locals = locals # a class predicate's parameters, read as locals: name => Rel::Arg
         @model = model
         @models = models
@@ -40,6 +40,8 @@ module AxumDsl
         @kind = kind
         @bad = bad
         @used = used
+        @dialect = dialect.to_sym
+        @inline = inline
         @where_nots = {}.compare_by_identity # the `not` calls of a `where.not(...)`, read as one step
         @arg_uses = Hash.new(0) # how many times each `arg(:name)` is read
         @enum_args = {} # arg name => { "column", "model", "values" } of the enum column it is compared with or written to
@@ -54,13 +56,15 @@ module AxumDsl
         @root = @models.table(@model)
         @rel = Rel.from(@root)
         @joined = {}
+        @includes = []
         @selected = false
         @env = @locals.dup
         @stack = []
-        steps = chain(single(body))
+        steps = @inline && body.nil? ? [] : chain(single(body))
         term = nil
         steps.each_with_index do |step, i|
-          if TERMINALS.include?(step.name.to_s)
+          is_touch_term = step.name == :touch && (@inline || !call_args(step).all?(&:empty?))
+          if TERMINALS.include?(step.name.to_s) || (@inline && step.name == :last && call_args(step).all?(&:empty?)) || is_touch_term
             bad(step, "`#{step.name}` ends the chain; nothing can follow it") unless i == steps.size - 1
             term = step
           else
@@ -69,6 +73,10 @@ module AxumDsl
         end
         only_own_type
         out = finish(term, steps)
+        unless @includes.empty?
+          preload_plan = build_preload_plan(out)
+          out = out.merge(includes: preload_plan)
+        end
         @hashed_args.each { |name| bad(body, "#{@label}: `arg(:#{name})` is hashed into the digest column, so it can not be used anywhere else in the chain") if @arg_uses[name] > 1 }
         out = out.merge(hashed_args: @hashed_args, validate_password: @validate_password) unless @hashed_args.empty?
         out = out.merge(enum_args: @enum_args) unless @enum_args.empty?
@@ -88,6 +96,7 @@ module AxumDsl
         @root = @models.table(@model)
         @rel = Rel.from(@root)
         @joined = {}
+        @includes = []
         @selected = false
         @env = {}
         @stack = []
@@ -96,6 +105,7 @@ module AxumDsl
           if TERMINALS.include?(step.name.to_s)
             bad(step, pairs ? "the relation given to `insert_from` is rows, so `#{step.name}` can not be in it" : "a subrelation of model #{@model} ends in `select`, so `#{step.name}` can not be in it")
           end
+          bad(step, "a subrelation of model #{@model} can not use `includes`") if step.name.to_s == "includes"
           bad(step, "the relation given to `insert_from` takes no `select`: the values are its `column: value` pairs") if pairs && step.name.to_s == "select"
           apply(step)
         end
@@ -215,6 +225,7 @@ module AxumDsl
         when "or" then add_or(step)
         when "joins" then add_joins(step)
         when "left_joins" then add_joins(step, left: true)
+        when "includes" then add_includes(step)
         when "select" then add_select(step)
         when "order" then add_order(step)
         when "limit" then add_limit(step)
@@ -223,6 +234,9 @@ module AxumDsl
         when "distinct"
           no_args(step)
           @rel = @rel.distinctly
+        when "none"
+          no_args(step)
+          @rel = @rel.none
         else
           scope = @models.scope(@model, name)
           scope ? apply_scope(step, scope) : unknown_step(step)
@@ -386,6 +400,32 @@ module AxumDsl
         have = @joined.keys
         bad(node, "`#{key}` is not joined#{have.empty? ? '' : " (joined: #{have.join(', ')})"}; join the association first with `joins(:#{key})`",
             word: key, from: have)
+      end
+
+      # `includes(:assoc, ...)`: static eager-loading plan validated against declared model associations.
+      def add_includes(step)
+        list, kw = call_args(step)
+        bad(step, "`includes` takes association names: `includes(:messages)`") if list.empty? || !kw.empty?
+        list.each do |n|
+          name = symbol(n, "an association name")
+          bad(n, "`:#{name}` is already in `includes`") if @includes.any? { |a| a[:name] == name }
+          assoc = association(n, @model, name)
+          if assoc[:through]
+            bad(n, "`includes` does not support the `through:` association `:#{name}` yet; include `:#{assoc[:through]}` directly")
+          end
+          @includes << assoc
+        end
+      end
+
+      def build_preload_plan(out)
+        fields = out.dig(:returns, :fields) || []
+        @includes.map do |assoc|
+          plan = render { Rel.preload_query(assoc, tables, dialect: @dialect) }
+          if @selected && !fields.any? { |f| f[:name] == plan["parent_key"] }
+            bad(@body, "`includes(:#{assoc[:name]})` needs `:#{plan['parent_key']}` in `select(...)` to link preloaded rows")
+          end
+          plan
+        end
       end
 
       # `joins` and `left_joins` (LEFT OUTER JOIN: the columns of what it joins may be NULL).
@@ -647,6 +687,7 @@ module AxumDsl
         case node
         when Prism::StringNode then Rel::Lit.new(node.unescaped)
         when Prism::IntegerNode then Rel::Lit.new(node.value)
+        when Prism::FloatNode then Rel::Lit.new(node.value)
         when Prism::TrueNode then Rel::Lit.new(true)
         when Prism::FalseNode then Rel::Lit.new(false)
         when Prism::NilNode then Rel::Lit.new(nil)
@@ -781,7 +822,7 @@ module AxumDsl
               when Rel::Expr then v.type.to_s
               when Rel::Lit
                 bad(node, "bind `#{key}` of expr `#{name}` can not be nil") if v.value.nil?
-                { String => "string", Integer => "i64" }.fetch(v.value.class, "bool")
+                { String => "string", Integer => "i64", Float => "f64" }.fetch(v.value.class, "bool")
               else bad(node, "bind `#{key}` of expr `#{name}` is `arg(:name)`, a literal or `expr(:name)`")
               end
         bad(node, "expr `#{name}` takes `#{key}` as :#{type}, but this value is :#{got}") unless got == type
@@ -802,72 +843,146 @@ module AxumDsl
         end
         return finish_execute(term, name) if @kind == "execute"
 
-        bad(term, "`#{name}` changes data, so it belongs in an `execute`") if WRITES.include?(name)
+        bad(term, "`#{name}` changes data, so it belongs in an `execute`") if WRITES.include?(name) || name == "touch"
         shape = @returns["shape"]
         if @rel.tail && (term || shape != "list")
           bad(term || @body, "`last` gives the last rows as a list: `order(...).last(n)` with `returns: list(:Record)` and no end of the chain")
         end
+        if @inline && name == "last"
+          bad(term, "`last` without an argument gives one row, so it can not be combined with `limit`") if @rel.limit
+          if @rel.orders.empty?
+            check_column(term, @root, "id")
+            @rel = @rel.order_by(Rel::Order.new(Rel::Col.new(nil, "id"), true, false))
+          else
+            @rel = @rel.with(orders: @rel.orders.map { |t| Rel::Order.new(t.value, !t.desc, t.nocase) }.freeze)
+          end
+          return render { Rel.first(@rel, tables, dialect: @dialect) }
+        end
+        if name == "find_or_create_by"
+          bad(term, "`find_or_create_by` returns one row, so `returns:` must be `:Record?`") unless shape == "one"
+          return finish_find_or_create_by(term)
+        end
         if term.nil?
           if shape == "scalar"
-            bad(@body, "#{@label} returns one value, so the chain ends in `count`, `exists?` or `pick(:column)`")
+            bad(@body, "#{@label} returns one value, so the chain ends in `count`, `exists?`, `pick(:column)`, `sum(:column)`, `average(:column)`, `minimum(:column)` or `maximum(:column)`")
           end
-          return render { shape == "list" ? Rel.all(@rel, tables) : Rel.first(@rel, tables) }
+          return render { shape == "list" ? Rel.all(@rel, tables, dialect: @dialect) : Rel.first(@rel, tables, dialect: @dialect) }
+        end
+        bad(term, "`includes` preloads associations for row queries, not `#{name}`") unless @includes.empty?
+        if %w[pluck ids].include?(name)
+          bad(term, "`#{name}` gives a list of scalar values, so `returns:` must be a scalar list") unless shape == "scalar_list"
+          res =
+            if name == "ids"
+              no_args(term)
+              check_column(term, @root, "id")
+              render { Rel.ids(@rel, tables, dialect: @dialect) }
+            else
+              list, kw = call_args(term)
+              bad(term, "`pluck` takes one column or expression: `pluck(:name)`") unless list.size == 1 && kw.empty?
+              col = select_value(list[0])
+              render { Rel.pluck(@rel, col, tables, dialect: @dialect) }
+            end
+          check_scalar_list(term, res[:returns])
+          return res
         end
         bad(term, "`#{name}` gives one value, but `returns:` is a record; the chain with no terminal gives the rows") unless shape == "scalar"
         res = case name
               when "count"
                 no_args(term)
-                render { Rel.count(@rel, tables) }
+                render { Rel.count(@rel, tables, dialect: @dialect) }
               when "exists?"
                 list, kw = call_args(term)
                 bad(term, "`exists?` takes no arguments, or `column: value` pairs as `where` does") unless list.empty?
                 add_where(term, false) unless kw.empty?
-                render { Rel.exists(@rel, tables) }
+                render { Rel.exists(@rel, tables, dialect: @dialect) }
+              when "sum", "average", "minimum", "maximum"
+                list, kw = call_args(term)
+                bad(term, "`#{name}` takes one column or expression: `#{name}(:column)`") unless list.size == 1 && kw.empty?
+                col = order_value(list[0])
+                render { Rel.public_send(name, @rel, col, tables, dialect: @dialect) }
               else
                 list, kw = call_args(term)
                 bad(term, "`pick` takes one column, expr or aggregate: `pick(:name)`") unless list.size == 1 && kw.empty?
                 col = pick_value(list[0])
-                render { Rel.pick(@rel, col, tables) }
+                render { Rel.pick(@rel, col, tables, dialect: @dialect) }
               end
         check_scalar(term, res[:returns])
         res
       end
 
+      def finish_find_or_create_by(term)
+        values, = values_of(term, false)
+        ins_values = values.dup
+        fill_before_create(ins_values)
+        note_current_defaults(ins_values)
+        ins_values["type"] = Rel::Lit.new(@model.to_s) if @models.parent(@model)
+        extra = ins_values.reject { |k, v| values.key?(k) && values[k] == v }
+        render { Rel.find_or_create_by(@rel, values, tables, extra_insert: extra, dialect: @dialect) }
+      end
+
       def finish_execute(term, name)
-        bad(@body, "#{@label} ends in a write: `touch_all`, `delete_all`, `destroy`, `update(...)`, `update_all(...)` or `insert!(...)`") unless term
+        bad(@body, "#{@label} ends in a write: `touch_all`, `delete_all`, `destroy`, `update(...)`, `update_all(...)`, `increment!(...)`, `decrement!(...)` or `insert!(...)`") unless term
         bad(term, "`#{name}` reads, so it belongs in a `query`") if READS.include?(name)
+        bad(term, "`includes` preloads associations for queries, not `#{name}`") unless @includes.empty?
         bad(term, "`last`, `offset` and `distinct` read rows, so they belong in a `query`, not before `#{name}`") if @rel.tail || @rel.offset || @rel.distinct
         case name
-        when "touch_all"
-          no_args(term)
-          render { Rel.touch(@rel, tables) }
+        when "touch_all", "touch"
+          list, kw = call_args(term)
+          bad(term, "`#{name}` takes no arguments or one timestamp column: `#{name}` or `#{name}(:last_seen_at)`") unless list.size <= 1 && kw.empty?
+          col = list.empty? ? nil : check_column(list[0], @root, symbol(list[0], "a column"))
+          render { Rel.touch(@rel, tables, column: col, dialect: @dialect) }
+        when "increment!", "decrement!"
+          finish_adjust_counter(term, name)
         when "delete_all"
           no_args(term)
-          render { Rel.delete(@rel, tables) }
+          render { Rel.delete(@rel, tables, dialect: @dialect) }
         when "destroy"
           no_args(term)
           finish_destroy(term)
         when "becomes!"
-          render { Rel.update(@rel, becomes_values(term), tables, stamp: true) }
+          render { Rel.update(@rel, becomes_values(term), tables, stamp: true, dialect: @dialect) }
         else
           values, = values_of(term, false)
-          render { Rel.update(@rel, values, tables, stamp: name == "update") }
+          render { Rel.update(@rel, values, tables, stamp: name == "update", dialect: @dialect) }
         end
       end
 
-      # `destroy` deletes the row and what its model's `dependent:` associations say goes with it: Db::Rel.destroy with the
-      # plan of Db::Models#destroy_plan, an ordered list of DELETEs ending in the root's. A model with no dependent is
-      # the one DELETE `delete` is, so that is an ordinary statement; with dependents the statements run as one unit
-      # (the call site is a `transaction`), `sqls` carries them all and `sql` is the root's, whose row count the
-      # caller gets.
+      def finish_adjust_counter(term, name)
+        list, kw = call_args(term)
+        bad(term, "`#{name}` takes a numeric column and an optional step: `#{name}(:views)` or `#{name}(:views, 1)`") unless (1..2).cover?(list.size) && kw.empty?
+        col = check_column(list[0], @root, symbol(list[0], "a column"))
+        by = list.size == 2 ? counter_step(list[1], name) : Rel::Lit.new(1)
+        render { name == "increment!" ? Rel.increment(@rel, col, by, tables, dialect: @dialect) : Rel.decrement(@rel, col, by, tables, dialect: @dialect) }
+      end
+
+      def counter_step(node, name)
+        v = value(node)
+        if v.is_a?(Rel::Arg)
+          bad(node, "`#{name}` step takes a numeric argument (:i64 or :f64), `#{v.name}` is :#{@args[v.name]}") unless %w[i64 i32 f64].include?(@args[v.name])
+          v
+        elsif v.is_a?(Rel::Lit) && (v.value.is_a?(Integer) || v.value.is_a?(Float))
+          v
+        else
+          bad(node, "`#{name}` step takes a number or numeric `arg(:name)`")
+        end
+      end
+
+      # `destroy` deletes the row and what its model's `dependent:` associations say goes with it: Db::Rel.destroy_plan_sql
+      # with the plan of Db::Models#destroy_plan, an ordered list of UPDATE/DELETEs ending in the root's (plus any
+      # pre-flight restrict checks). A model with no dependent is the one DELETE `delete` is, so that is an ordinary
+      # statement; with dependents the statements run as one unit (the call site is a `transaction`), `sqls` carries
+      # them all and `sql` is the root's, whose row count the caller gets.
       def finish_destroy(term)
         plan = begin
           @models.destroy_plan(@model)
         rescue Db::Models::Unresolved => e
           bad(term, e.message, word: e.word, from: e.from)
         end
-        sqls = render { Rel.destroy(@rel, plan, tables) }.map { |s| s[:sql] }
-        { sql: sqls.last, sqls: (sqls if sqls.size > 1), returns: { shape: :execute } }
+        res = render { Rel.destroy_plan_sql(@rel, plan, tables, dialect: @dialect) }
+        sqls = res[:statements].map { |s| s[:sql] }
+        out = { sql: sqls.last, sqls: (sqls if sqls.size > 1), returns: { shape: :execute } }
+        out[:restrict_checks] = res[:checks] unless res[:checks].empty?
+        out
       end
 
       def insert(term)
@@ -884,7 +999,7 @@ module AxumDsl
           bad(term, "an insert in a query needs `returning: :column` and a scalar `returns:`; to insert alone write an `execute`") unless returning && @returns["shape"] == "scalar"
         end
         values["type"] = Rel::Lit.new(@model.to_s) if @models.parent(@model)
-        res = render { Rel.insert(@root, values, tables, returning: returning, on_duplicate: on_duplicate) }
+        res = render { Rel.insert(@root, values, tables, returning: returning, on_duplicate: on_duplicate, dialect: @dialect) }
         check_scalar(term, res[:returns]) if @kind == "query"
         res
       end
@@ -898,7 +1013,7 @@ module AxumDsl
           shown = { now: "Time.now", uuid: "Random.uuid" }.fetch(c["value"]) { c["value"].slice }
           v = { now: Rel::NOW, uuid: Rel::UUID }.fetch(c["value"]) { value(c["value"]) }
           want = @schema.columns(@root).find { |x| x[:name] == column }[:type].to_sym
-          got = v.is_a?(Rel::Lit) ? { String => :string, Integer => :i64, TrueClass => :bool, FalseClass => :bool }[v.value.class] : v.type.to_sym
+          got = v.is_a?(Rel::Lit) ? { String => :string, Integer => :i64, Float => :f64, TrueClass => :bool, FalseClass => :bool }[v.value.class] : v.type.to_sym
           unless got == want || (got == :i64 && %i[i32 f64].include?(want))
             bad(c["node"], "`before_create`: `#{column}` is :#{want}, but `#{shown}` is a :#{got}")
           end
@@ -938,7 +1053,7 @@ module AxumDsl
         bad(term, "`insert_from` needs at least one column: value") if pairs.empty?
         source, values = read_subrelation(list[0], pairs: pairs)
         values["type"] = Rel::Lit.new(@model.to_s) if @models.parent(@model)
-        render { Rel.insert_from(@root, source, values, tables, on_duplicate: on_duplicate) }
+        render { Rel.insert_from(@root, source, values, tables, on_duplicate: on_duplicate, dialect: @dialect) }
       end
 
       def model_root?(node) = model_chain?(node) || node.is_a?(Prism::ConstantReadNode) || node.is_a?(Prism::ConstantPathNode)
@@ -1003,7 +1118,7 @@ module AxumDsl
       # remembered as one the statement hashes (bcrypt, cost 12) before it is bound. nil when the pair is an ordinary column.
       def secure_password_value(term, el, key)
         sp = @models.secure_password(@model)
-        return unless sp && key == sp["attribute"] && %i[insert! update].include?(term.name)
+        return unless sp && key == sp["attribute"] && %i[insert! update find_or_create_by].include?(term.name)
 
         v = el.value.is_a?(Prism::CallNode) && el.value.receiver.nil? && el.value.name == :arg ? value(el.value) : nil
         bad(el.value, "`#{key}:` of a model with has_secure_password takes `arg(:name)`, a string arg that is hashed into `#{key}_digest`") unless v.is_a?(Rel::Arg)
@@ -1015,11 +1130,26 @@ module AxumDsl
 
 
       def check_scalar(term, got)
+        return if @inline && @returns["type"].nil?
+
         want = [@returns["type"], @returns["nilable"] ? true : false]
-        return if [got[:type].to_s, got[:optional]] == want
+        got_type = got[:type].to_s
+        type_ok = got_type == want[0] || (got_type == "time" && want[0] == "string")
+        return if type_ok && got[:optional] == want[1]
 
         hint = term.name == :pick && got[:optional] && !want[1] ? "; a pick may find no row or a NULL, so it is optional unless it is an aggregate that can not be NULL: `pick(coalesce(group_concat(:column), \"\"))`" : ""
         bad(term, "`#{term.name}` gives #{shown(got[:type], got[:optional])}, but `returns:` says #{shown(*want)}#{hint}")
+      end
+
+      def check_scalar_list(term, got)
+        return if @inline && @returns["type"].nil?
+
+        want = [@returns["type"], @returns["nilable"] ? true : false]
+        got_type = got[:type].to_s
+        type_ok = got_type == want[0] || (got_type == "time" && want[0] == "string")
+        return if type_ok && got[:optional] == want[1]
+
+        bad(term, "`#{term.name}` gives list(#{shown(got[:type], got[:optional])}), but `returns:` says list(#{shown(*want)})")
       end
 
       def shown(type, optional) = ":#{type}#{'?' if optional}"

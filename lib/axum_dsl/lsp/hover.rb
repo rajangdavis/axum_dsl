@@ -2,15 +2,12 @@
 
 module AxumDsl
   module Lsp
-    # Hover over a declaration: the call's own name, one of its positional arguments, a keyword, or a keyword's
-    # value, described from SIG. Pure: the analysis holds the text and Position converts the columns.
-    #
-    # The document is parsed per hover (milliseconds), and Prism's parse is error-tolerant, so a hover still
-    # works on a file with a mistake above it.
+    # Computes LSP hover payloads for declarations, arguments, keywords, typed expressions,
+    # and SQL statements. Parses on demand with Prism so hover still works on files with errors.
     module Hover
       module_function
 
-      # line0 and utf16_col are LSP's (0-based, UTF-16). Returns {"contents" => ..., "range" => ...}, or nil.
+      # Returns { contents: ..., range: ... } for 0-based line and UTF-16 column, or nil.
       def at(analysis, line0, utf16_col)
         lines = analysis.lines
         return nil if line0.negative? || line0 >= lines.size
@@ -23,15 +20,14 @@ module AxumDsl
         calls = []
         each_node(program) { |node| calls << node if node.is_a?(Prism::CallNode) && contains?(node.location, offset) }
         named = calls.select { |call| contains?(call.message_loc, offset) }
-        # A statement call and a typed position in a body come first: inside a body `params` is a read of the
-        # route's params, not the `params` declaration.
+        # Check statements and typed body positions before declarations so `params` inside
+        # a route body shows the route's params rather than the `params` declaration.
         found = statement(analysis, lines, named.last) || typed(analysis, line0 + 1, byte_col) ||
                 (calls.empty? ? nil : declaration(lines, named.last) || argument(analysis, lines, program, calls.last, offset))
         with_derivation(analysis, found, line0 + 1, byte_col)
       end
 
-      # How the types derive (TypeGraph), appended to whatever the position already says: for a derived node there, what it takes
-      # its type from, e.g. a record field from the column a relation selects.
+      # Appends TypeGraph derivation info (e.g. which table column a record field derives from) when present.
       def with_derivation(analysis, found, line, byte_col)
         text = analysis.graph&.hover_markdown(analysis.real, line, byte_col)
         return found if text.nil?
@@ -40,14 +36,14 @@ module AxumDsl
         found.merge(contents: found[:contents].merge(value: "#{found[:contents][:value]}\n\n#{text}"))
       end
 
-      # The cursor is on the name of a call to a declared `query` or `execute`: its signature and its SQL.
+      # Returns hover info for a call to a declared `query`, `execute`, or raising helper.
       def statement(analysis, lines, call)
         return nil if call.nil? || call.receiver
 
         query = AxumSource.statements(analysis.ir)[call.name.to_s.delete_suffix("!")]
         if query
           text = AxumSource.statement_markdown(query, AxumSource.migration_sql(analysis.ir))
-          text += "\n\n`#{call.name}` is the raising form: the row, or ActiveRecord::RecordNotFound when there is none." if call.name.to_s.end_with?("!")
+          text += "\n\n`#{call.name}` is the raising form: returns the row, or raises `ActiveRecord::RecordNotFound` if none matches." if call.name.to_s.end_with?("!")
           return item(lines, call.message_loc, text)
         end
 
@@ -55,20 +51,19 @@ module AxumDsl
         kinds && item(lines, call.message_loc, "**`#{call.name}`** - helper\n\n- #{AxumSource.raises_text(kinds, "helper `#{call.name}`")}")
       end
 
-      # What the compiler typed that is not a declaration (those are described from SIG): a parameter, a local
-      # or an expression of a body. The entries of the compile are the ones `check --types` prints.
+      # Compiler-typed non-declaration entries (parameters, locals, expressions) matching `check --types`.
       DECLARATION_KINDS = %w[declaration field helper].freeze
 
       def typed(analysis, line, byte_col)
         entries = analysis.entries.reject { |e| DECLARATION_KINDS.include?(e[:kind]) }
-        entry = Spans.smallest(entries, line, byte_col) { |e| e[:kind] == "expression" ? 1 : 0 } # a named kind over a bare expression
+        entry = Spans.smallest(entries, line, byte_col) { |e| e[:kind] == "expression" ? 1 : 0 } # prefer named kind over bare expression
         return nil if entry.nil?
 
         head = entry[:name] ? "**`#{entry[:name]}`** - #{entry[:kind]}" : "**#{entry[:kind]}**"
         { contents: { kind: "markdown", value: "#{head}\n\n`#{entry[:type]}`" }, range: Spans.range(analysis.lines, entry) }
       end
 
-      # The cursor is on the call's own name: describe the declaration.
+      # Returns SIG hover info when the cursor is on a declaration name.
       def declaration(lines, call)
         return nil if call.nil?
 
@@ -81,9 +76,9 @@ module AxumDsl
         item(lines, loc, doc)
       end
 
-      # The cursor is on an argument or a keyword of `call`: describe what SIG accepts there.
+      # Returns SIG hover info when the cursor is on a positional arg, keyword, or keyword value.
       def argument(analysis, lines, program, call, offset)
-        sig = AxumDsl.sig_variants(call.name).first # the cursor knows no context: the first signature describes the arguments
+        sig = AxumDsl.sig_variants(call.name).first # fallback to first variant when cursor context is unknown
         return nil if sig.nil?
 
         args = call.arguments&.arguments || []
@@ -115,7 +110,7 @@ module AxumDsl
         nil
       end
 
-      # What a value there is, plus the declaration a name points at.
+      # Formats an argument value tooltip plus its declaration location if applicable.
       def value_text(analysis, program, node, kind)
         parts = []
         literal = literal_of(node)
@@ -139,7 +134,7 @@ module AxumDsl
         end
       end
 
-      # "declared at line N" for a symbol naming a `params` group above: the question an editor asks next.
+      # Returns "declared at line N" for a symbol referencing a `params` group in the file.
       def declared_at(program, node)
         name = node.is_a?(Prism::SymbolNode) ? node.unescaped : nil
         return nil if name.nil?
@@ -151,7 +146,7 @@ module AxumDsl
         declared && "declared at line #{declared.location.start_line}"
       end
 
-      # A range from the compiler's 1-based byte columns, converted to LSP's UTF-16 columns at the edge.
+      # Converts 1-based byte columns into an LSP UTF-16 range.
       def range_for(lines, line1, byte_col, end_byte_col)
         text = lines[line1 - 1].to_s
         { start: { line: line1 - 1, character: Position.to_lsp(text, byte_col) },

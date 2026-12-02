@@ -39,7 +39,7 @@ make deps           # bundle install
   axum and its dependencies compile once for the whole suite. `RUSTFLAGS ?= -Dwarnings`, so a generated
   crate must build warning-free.
 - `check-fast` is `dsl-check rbi-check test-ruby typecheck`, ordered most-informative-first: `dsl-check`
-  is the only place `make check` runs the compiler over `examples/*.axum.rb`, so a crash in the compiler
+  is the only place `make check` runs the compiler over `examples/*/config/application.rbst` (and `examples/split/split.axum.rb`), so a crash in the compiler
   surfaces before anything that can mask it. A stale `rbi/dsl.rbi` stops `rbi-check`, and
   `test/test_body_surface.rb` re-checks the same rbi inside `test-ruby`, so with either of them first an
   example that will not compile was reported as an rbi failure instead — which is how a

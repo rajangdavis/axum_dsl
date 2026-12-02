@@ -10,14 +10,15 @@ module AxumDsl
     # The calls a body makes by name. bin/gen_rbi declares exactly these for Sorbet, and test/test_body_surface.rb
     # holds the two lists equal so the rbi cannot drift from what the compiler accepts.
     BODY_CALLS = %i[params errors text json html halt head redirect_to status content_type headers etag setting rust
-                    file_text file_path entry entry_args h raw render send_file find_signed find_signed! rails_signed_id_for
+                    file_text file_path entry entry_args h raw render send_file send_data fresh_when stale? find_signed find_signed! rails_signed_id_for
                     turbo_signed_stream_name global_id_param rails_signed_global_id json_object json_array urlsafe_base64 urlsafe_decode64 qr_code_svg opengraph_unfurl web_push webhook_post later active_storage_disk_path active_storage_verified_id active_storage_verified_key active_storage_direct_upload_url active_storage_disk_upload active_storage_key active_storage_blob_id rate_limited? respond cookie_header inline_disposition crc32 url_encode plain_text action_text_html request_body request_upload image_variant
-                    cookie set_cookie delete_cookie random_token request_ip request_base_url request_path request_query request_method user_agent request_referrer turbo_frame_request? turbo_stream_request? request current take_flash no_flash flash_now transaction respond_to t
+                    cookie set_cookie delete_cookie random_token utc_now utc_ago request_ip request_base_url request_path request_query request_method user_agent request_referrer turbo_frame_request? turbo_stream_request? request current take_flash no_flash flash_now transaction respond_to t
                     broadcast broadcast_to broadcast_turbo broadcast_append_to broadcast_prepend_to broadcast_replace_to broadcast_update_to broadcast_remove_to
-                    close_remote_connections cable_subscribers? render_string render_to_string attach purge].freeze
+                    close_remote_connections cable_subscribers? render_string render_to_string attach purge
+                    perform_later perform_later_in mail].freeze
 
     RESPONSE_BODY_KINDS = %i[route before not_found error].freeze
-    RESPONSE_HELPERS = %i[json text html halt head redirect_to render send_file respond_to].freeze
+    RESPONSE_HELPERS = %i[json text html halt head redirect_to render send_file send_data respond_to].freeze
     INTO = "::axum::response::IntoResponse::into_response"
     RENDER_KEYWORDS = %i[status content_type headers locals from layout frame_layout].freeze
     RESPONSE_KEYWORDS = %i[status content_type].freeze
@@ -62,7 +63,7 @@ module AxumDsl
                       csv: "text/csv", form: "application/x-www-form-urlencoded" }.freeze
     MEDIA_TYPE = %r{\A[!\#$%&'*+\-.^_`|~0-9A-Za-z]+/[!\#$%&'*+\-.^_`|~0-9A-Za-z]+(?:[ \t]*;[ \t]*[!\#$%&'*+\-.^_`|~0-9A-Za-z]+[ \t]*=[ \t]*(?:[!\#$%&'*+\-.^_`|~0-9A-Za-z]+|"[^"\\\x00-\x1f\x7f]*"))*\z}
 
-    # :time stays in axum_dsl (owner decision). Extending OPT_FIXED here gives R2rCore::Body's opt/opt_of full
+    # :time stays in axum_dsl rather than the kernel. Extending OPT_FIXED here gives R2rCore::Body's opt/opt_of full
     # nil-narrowing and Option support for :otime without leaking :time into the kernel.
     OPT_FIXED = R2rCore::Body::OPT_FIXED.merge(otime: :time).freeze
     OPT = CompositeTypes::OptTable.new(OPT_FIXED)
@@ -93,6 +94,7 @@ module AxumDsl
       @content_type = nil
       @headers = nil
       @etag = nil
+      @fresh_when = nil
       @computed_headers = []
       @needs = {}
       @cookies_written = false
@@ -152,10 +154,10 @@ module AxumDsl
     def serde_json_crate = "serde_json"
     def opt_str_type?(t) = %i[ostr otime].include?(t)
     def top_level_decl?(name) = !AxumDsl.sig_variants(name).empty?
-    def async_context? = @tool.to_s.start_with?("tool ", "helper ", "prompt ", "resource ", "current ")
+    def async_context? = @tool.to_s.start_with?("tool ", "helper ", "prompt ", "resource ", "current ") || @kind == :job
 
     def each_stmt_allowed?(n)
-      route_stmt?(n) || cookie_stmt?(n) || each_call?(n) || n.is_a?(Prism::LocalVariableWriteNode) || guard_clause?(n)
+      route_stmt?(n) || cookie_stmt?(n) || each_call?(n) || job_or_mailer_call?(n) || n.is_a?(Prism::LocalVariableWriteNode) || guard_clause?(n)
     end
 
     def statement(n, env)
@@ -172,7 +174,7 @@ module AxumDsl
     end
 
     def statement_extra(n, env)
-      return query_stmt(n, env) if bare_query_call?(n) || cable_call?(n)
+      return query_stmt(n, env) if bare_query_call?(n) || cable_call?(n) || job_or_mailer_call?(n)
       return query_stmt(n, env) if n.is_a?(Prism::CallNode) && n.receiver.nil? && n.name == :transaction && n.block
 
       nil
@@ -195,6 +197,8 @@ module AxumDsl
       end
       reject_in_record_method(n) if @record_method
       return envelope_read(n, args, env) if name == :[] && (n.receiver.is_a?(Prism::LocalVariableReadNode) || envelope_def_site?(n.receiver)) && env[n.receiver.name] == :params_envelope
+      return inline_relation_call(n, env) if inline_relation_for(n)
+      return mailer_delivery_expr(n, args, env) if mailer_delivery_call?(n)
 
       super
     end
@@ -210,10 +214,16 @@ module AxumDsl
       end
       if n.receiver.is_a?(Prism::ConstantReadNode)
         return bcrypt_call(n, args, env) if n.receiver.name == :Bcrypt
+        return job_enqueue_call(n, n.receiver.name.to_s, args, env, delayed: n.name == :perform_later_in) if %i[perform_later perform_later_in].include?(n.name)
+        if (@flags["mailers"] || {}).key?(n.receiver.name.to_s)
+          bad(n, "mailer call `#{n.receiver.name}.#{n.name}(...)` must end with `.deliver_now` or `.deliver_later`")
+        end
+        return record_new_call(n, args, env) if n.name == :new && @record_types.to_a.include?(:"struct:#{n.receiver.name}")
         return super if n.receiver.name == :Rust || @bindings.key?(n.receiver.name.to_s)
 
+        known_consts = @bindings.keys + %w[Rust Bcrypt] + (@flags["jobs"] || {}).keys + (@flags["mailers"] || {}).keys
         bad(n.receiver, "unknown constant `#{n.receiver.name}`; bindings are loaded with use_bindings :name#{@bindings.empty? ? '' : " (loaded: #{@bindings.keys.join(', ')})"}",
-            word: n.receiver.name, from: @bindings.keys + %w[Rust Bcrypt])
+            word: n.receiver.name, from: known_consts)
       end
       bad(n.receiver, "unknown constant `#{n.receiver.slice}`")
     end
@@ -241,7 +251,7 @@ module AxumDsl
       nil
     end
 
-    # Convenience alias for internal methods written before K7.
+    # Short alias for `rust_name`.
     def rname(name) = rust_name(name)
   end
 
@@ -301,7 +311,10 @@ module AxumDsl
       request_body: R2rCore::BodySurface.handler { |body, n, _env| body.request_body_call(n, body.call_args(n)) },
       request_upload: R2rCore::BodySurface.handler { |body, n, _env| body.request_upload_call(n, body.call_args(n)) },
       image_variant: R2rCore::BodySurface.handler { |body, n, env| body.image_variant_call(n, body.call_args(n), env) },
+      utc_now: R2rCore::BodySurface.handler { |body, n, _env| body.utc_now_call(n, body.call_args(n)) },
+      utc_ago: R2rCore::BodySurface.handler { |body, n, env| body.utc_ago_call(n, body.call_args(n), env) },
       cookie: R2rCore::BodySurface.handler { |body, n, _env| body.cookie_call(n, body.call_args(n)) },
+      stale?: R2rCore::BodySurface.handler { |body, n, env| body.stale_call(n, body.call_args(n), env) },
       current: R2rCore::BodySurface.handler { |body, n, _env| body.current_call(n, body.call_args(n)) },
       take_flash: R2rCore::BodySurface.handler { |body, n, _env| body.take_flash_call(n, body.call_args(n)) },
       no_flash: R2rCore::BodySurface.handler { |body, n, _env| body.flash_value_call(n, :no_flash, body.call_args(n)) },
@@ -314,7 +327,10 @@ module AxumDsl
       entry: R2rCore::BodySurface.handler { |body, n, _env| body.entry_call(n, body.call_args(n)) },
       entry_args: R2rCore::BodySurface.handler { |body, n, env| body.entry_args_call(n, body.call_args(n), env) },
       attach: R2rCore::BodySurface.handler { |body, n, env| body.statement_named(n.name) ? nil : body.attach_call(n, body.call_args(n), env) },
-      purge: R2rCore::BodySurface.handler { |body, n, env| body.statement_named(n.name) ? nil : body.purge_call(n, body.call_args(n), env) }
+      purge: R2rCore::BodySurface.handler { |body, n, env| body.statement_named(n.name) ? nil : body.purge_call(n, body.call_args(n), env) },
+      perform_later: R2rCore::BodySurface.handler { |body, n, env| body.bare_job_enqueue_call(n, body.call_args(n), env, delayed: false) },
+      perform_later_in: R2rCore::BodySurface.handler { |body, n, env| body.bare_job_enqueue_call(n, body.call_args(n), env, delayed: true) },
+      mail: R2rCore::BodySurface.handler { |body, n, _env| body.mail_call_outside_email(n) }
     }
 
     (WebBody::RESPONSE_HELPERS - %i[respond_to]).each do |name|
@@ -380,6 +396,7 @@ module AxumDsl
         content_type: R2rCore::BodySurface.handler { |body, n, _env| body.content_type_stmt(n, body.call_args(n)) },
         headers: R2rCore::BodySurface.handler { |body, n, env| body.headers_stmt(n, body.call_args(n), env) },
         etag: R2rCore::BodySurface.handler { |body, n, env| body.etag_stmt(n, body.call_args(n), env) },
+        fresh_when: R2rCore::BodySurface.handler { |body, n, env| body.fresh_when_stmt(n, body.call_args(n), env) },
         set_cookie: R2rCore::BodySurface.handler { |body, n, env| body.set_cookie_stmt(n, body.call_args(n), env) },
         delete_cookie: R2rCore::BodySurface.handler { |body, n, _env| body.delete_cookie_stmt(n, body.call_args(n)) },
         later: R2rCore::BodySurface.handler { |body, n, env| body.later_stmt(n, env) }

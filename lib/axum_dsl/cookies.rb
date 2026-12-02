@@ -558,14 +558,107 @@ module AxumDsl
       end
     end
 
+    # `format: :encrypted` / `encrypted: true`: AES-256-GCM authenticated encryption.
+    # Key = PBKDF2-HMAC-SHA256(secret, "authenticated encrypted cookie", 1000, 32), cached in OnceLock.
+    # AAD binds the cookie's name so an encrypted value cannot be transplanted to another cookie name.
+    # Nonce = fresh 12-byte OS-random value via `rand` per encryption.
+    # Wire format: `<base64url(nonce_12)>.<base64url(ciphertext_plus_tag)>`, URL-safe base64, no padding.
+    # Tampered ciphertext, wrong key, wrong cookie name (AAD mismatch), malformed base64, or short payload
+    # all return `None` cleanly with zero panics.
+    module Encrypted
+      SALT = "authenticated encrypted cookie"
+      ITERATIONS = 1_000
+      NONCE_LEN = 12
+      TAG_LEN = 16
+
+      module_function
+
+      def deps = ['aes-gcm = "0.11"', 'hmac = "0.12"', 'sha2 = "0.10"', 'pbkdf2 = "0.12"', 'base64 = "0.22"', 'rand = "0.9"']
+
+      def items(read:, set:)
+        return [] unless read || set
+
+        out = [
+          '// Encrypted cookies (format: :encrypted): AES-256-GCM with PBKDF2-HMAC-SHA256 key derivation.',
+          '// Wire format: <base64url(nonce_12)>.<base64url(ciphertext_plus_tag)> (no padding).',
+          '// Cookie name is bound as AAD so values cannot be transplanted between cookie names.',
+          'fn axum_dsl_cookie_encrypted_derive_key(secret: &[u8]) -> [u8; 32] {',
+          '    let mut key = [0u8; 32];',
+          '    // HMAC accepts any key length, so this cannot fail; the Result is for other PRFs.',
+          '    let _ = ::pbkdf2::pbkdf2::<::hmac::Hmac<::sha2::Sha256>>(',
+          '        secret,',
+          '        b"authenticated encrypted cookie",',
+          '        1_000,',
+          '        &mut key,',
+          '    );',
+          '    key',
+          '}',
+          '',
+          'fn axum_dsl_cookie_encrypted_key() -> &\'static [u8; 32] {',
+          '    static KEY: ::std::sync::OnceLock<[u8; 32]> = ::std::sync::OnceLock::new();',
+          '    KEY.get_or_init(|| axum_dsl_cookie_encrypted_derive_key(axum_dsl_cookie_key()))',
+          '}',
+          ''
+        ]
+        if set
+          out.concat([
+            'fn axum_dsl_cookie_encrypt(key: &[u8; 32], name: &str, value: &str) -> String {',
+            '    use ::aes_gcm::aead::{Aead, Payload};',
+            '    use ::aes_gcm::KeyInit;',
+            '    use ::base64::Engine;',
+            '    use ::rand::RngCore;',
+            '    let url = ::base64::engine::general_purpose::URL_SAFE_NO_PAD;',
+            '    let mut nonce = [0u8; 12];',
+            '    ::rand::rng().fill_bytes(&mut nonce);',
+            '    let cipher = ::aes_gcm::Aes256Gcm::new(&(*key).into());',
+            '    let payload = Payload { msg: value.as_bytes(), aad: name.as_bytes() };',
+            '    let Ok(ciphertext) = cipher.encrypt(&nonce.into(), payload) else {',
+            '        return String::new();',
+            '    };',
+            '    format!("{}.{}", url.encode(nonce), url.encode(ciphertext))',
+            '}',
+            ''
+          ])
+        end
+        if read
+          out.concat([
+            'fn axum_dsl_cookie_decrypt(key: &[u8; 32], name: &str, encrypted: &str) -> Option<String> {',
+            '    use ::aes_gcm::aead::{Aead, Payload};',
+            '    use ::aes_gcm::KeyInit;',
+            '    use ::base64::Engine;',
+            '    let url = ::base64::engine::general_purpose::URL_SAFE_NO_PAD;',
+            '    let (nonce_part, cipher_part) = encrypted.split_once(\'.\')?;',
+            '    let nonce_bytes = url.decode(nonce_part).ok()?;',
+            '    let nonce: [u8; 12] = nonce_bytes.try_into().ok()?;',
+            '    let ciphertext = url.decode(cipher_part).ok()?;',
+            '    if ciphertext.len() < 16 {',
+            '        return None;',
+            '    }',
+            '    let cipher = ::aes_gcm::Aes256Gcm::new(&(*key).into());',
+            '    let payload = Payload { msg: ciphertext.as_slice(), aad: name.as_bytes() };',
+            '    let plaintext = cipher.decrypt(&nonce.into(), payload).ok()?;',
+            '    String::from_utf8(plaintext).ok()',
+            '}',
+            ''
+          ])
+        end
+        out
+      end
+    end
+
     # The format a `cookies` declaration names => the module that emits for it. The hmac format keeps the
     # runtime names it has always had, so a service that does not use format: emits byte-identical code.
+    # `ALL_FORMATS` adds the AES-256-GCM `encrypted` backend while keeping `FORMATS` stable for signed formats.
     FORMATS = { "hmac" => Hmac, "rails" => RailsMessageVerifier, "rails7" => RailsJson }.freeze
+    ALL_FORMATS = FORMATS.merge("encrypted" => Encrypted).freeze
 
 
     module_function
 
-    def backend(format) = FORMATS.fetch(format)
+    def backend(format) = ALL_FORMATS.fetch(format)
+
+    def encrypted_deps = Encrypted.deps
+    def encrypted_items(read:, set:) = Encrypted.items(read: read, set: set)
 
     # The signed format a read or a write uses. The arrays are written by Body from each cookie call; the
     # fallback covers an IR made before a call recorded a format.
@@ -666,11 +759,13 @@ module AxumDsl
        "    line"]
     end
 
-    # The Cookie reader for one signed format: hmac verifies the raw value, rails decodes Rack's escaping
-    # before it verifies.
+    # The Cookie reader for one signed or encrypted format: hmac and encrypted read the raw base64url value,
+    # rails formats decode Rack's escaping before verifying.
     def read_lines(format)
       verify = if format == "hmac"
                  "axum_dsl_cookie_verify(axum_dsl_cookie_key(), name, signed)"
+               elsif format == "encrypted"
+                 "axum_dsl_cookie_decrypt(axum_dsl_cookie_encrypted_key(), name, signed)"
                else
                  "axum_dsl_cookie_verify_#{format}(name, &axum_dsl_cookie_unquote(signed))"
                end
@@ -692,11 +787,14 @@ module AxumDsl
        ""]
     end
 
-    # The Set-Cookie writer for one signed format: rails percent-encodes the whole signed value as Rack does.
+    # The Set-Cookie writer for one signed or encrypted format: hmac and encrypted emit raw base64url,
+    # rails formats percent-encode the whole signed value as Rack does.
     # rails7 also takes max_age: it becomes the signed metadata exp, separate from the HTTP Max-Age.
     def set_lines(format)
       value = if format == "hmac"
                 "axum_dsl_cookie_sign(axum_dsl_cookie_key(), name, value)"
+              elsif format == "encrypted"
+                "axum_dsl_cookie_encrypt(axum_dsl_cookie_encrypted_key(), name, value)"
               elsif format == "rails7"
                 "axum_dsl_cookie_quote(&axum_dsl_cookie_sign_rails7(name, value, max_age))"
               else
@@ -779,8 +877,8 @@ module AxumDsl
       (reads + writes).uniq.each do |format|
         out.concat(backend(format).items(read: reads.include?(format), set: writes.include?(format)))
       end
-      out.concat(quote_lines) if decl["unsigned_write"] || writes.any? { |format| format != "hmac" }
-      out.concat(unquote_lines) if decl["unsigned_read"] || reads.any? { |format| format != "hmac" }
+      out.concat(quote_lines) if decl["unsigned_write"] || writes.any? { |format| !%w[hmac encrypted].include?(format) }
+      out.concat(unquote_lines) if decl["unsigned_read"] || reads.any? { |format| !%w[hmac encrypted].include?(format) }
       reads.each { |format| out.concat(read_lines(format)) }
       out.concat(raw_read_lines) if decl["unsigned_read"]
       writes.each { |format| out.concat(set_lines(format)) }

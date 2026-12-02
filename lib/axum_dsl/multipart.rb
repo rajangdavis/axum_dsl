@@ -871,11 +871,23 @@ module AxumDsl
                     response
                 };
                 let limit = if multipart { AXUM_DSL_MULTIPART_LIMIT } else { 2 * 1024 * 1024 };
-                let query = req.uri().query().unwrap_or("").to_string();
+                let query = req.uri().query().map_or_else(String::new, str::to_owned);
+                let fast_urlencoded = !multipart && urlencoded && (!AXUM_DSL_MERGE_QUERY_PARAMS || query.is_empty()) && T::list_names().is_empty();
                 let bytes = match ::axum::body::to_bytes(req.into_body(), limit).await {
                     Ok(bytes) => bytes,
                     Err(_) => return Err(status_response(::axum::http::StatusCode::PAYLOAD_TOO_LARGE)),
                 };
+                if fast_urlencoded {
+                    if let Ok(direct) = ::axum::http::Request::builder()
+                        .method(::axum::http::Method::POST)
+                        .header(::axum::http::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(::axum::body::Body::from(bytes.clone()))
+                    {
+                        if let Ok(::axum::extract::Form(value)) = <::axum::extract::Form<T> as ::axum::extract::FromRequest<S>>::from_request(direct, state).await {
+                            return Ok(AxumDslForm(value));
+                        }
+                    }
+                }
                 let mut all: Vec<(String, String)> = Vec::new();
                 let mut files: Vec<(String, AxumDslUpload)> = Vec::new();
                 if multipart {

@@ -24,10 +24,11 @@ members = {}
 skipped = []
 irs = []
 Dir.mktmpdir do |dir|
-  Dir.glob(File.join(root, "{examples,test/vet}/*.axum.rb")).sort.each do |file|
+  Dir.glob(File.join(root, "{examples/*/config/application.rbst,examples/split/split.axum.rb,test/vet/*.axum.rb}")).sort.each do |file|
     ir = AxumDsl.read(file)
-    unless ir["crates"].to_a.empty?
-      skipped << "#{File.basename(file)} (#{ir['crates'].map { |c| c['name'] }.join(', ')})"
+    unvetted = ir["crates"].to_a.reject { |c| R2rCore.vetted_binding_crate?(c["name"], c["version"]) }
+    unless unvetted.empty?
+      skipped << "#{File.basename(file)} (#{unvetted.map { |c| c['name'] }.join(', ')})"
       next
     end
     abort "bin/vet_lock: #{file} and #{members[ir['name']]} both emit a package named #{ir['name'].inspect}" if members.key?(ir["name"])
@@ -49,13 +50,15 @@ Dir.mktmpdir do |dir|
     m.is_a?(Module) && !m.is_a?(Class) && m.respond_to?(:deps) && m.method(:deps).arity == 1
   end
   uncovered = mods.reject { |m| irs.any? { |ir| !m.deps(ir).to_s.empty? } }.map { |m| m.name.delete_prefix("AxumDsl::") }
-  {
-    "database" => ->(ir) { ir["database"] },
+  adapter_checks = AxumDsl::Db::ADAPTERS.keys.to_h do |adapter|
+    ["database :#{adapter}", ->(ir) { ir.dig("database", "adapter") == adapter }]
+  end
+  adapter_checks.merge(
     "set :log, :json" => ->(ir) { ir["log"] == "json" },
     "plain_text (Sanitize)" => ->(ir) { AxumDsl::Sanitize.plain_text?(ir) },
     "laws (proptest)" => ->(ir) { ir["laws"].to_a.any? },
     "route laws (tower)" => ->(ir) { ir["route_laws"] }
-  }.each { |name, used| uncovered << name unless irs.any?(&used) }
+  ).each { |name, used| uncovered << name unless irs.any?(&used) }
   abort "bin/vet_lock: no example or test/vet fixture exercises: #{uncovered.join(', ')}; add one" unless uncovered.empty?
 
   File.write(File.join(dir, "Cargo.toml"), <<~TOML)
@@ -64,8 +67,14 @@ Dir.mktmpdir do |dir|
     members = [#{members.keys.map(&:inspect).join(', ')}]
   TOML
   if deny
+    # Temporary workspace members are local vetting fixtures without a license field; mark them private so
+    # cargo-deny's [licenses.private] ignore = true applies without changing emitted goldens.
+    members.each_key do |name|
+      cargo_toml = File.join(dir, name, "Cargo.toml")
+      File.write(cargo_toml, File.read(cargo_toml).sub(/^\[package\]\n/, "[package]\npublish = false\n"))
+    end
     FileUtils.cp(AxumDsl::Emit::VETTED_LOCK, File.join(dir, "Cargo.lock"))
-    ok = system("cargo", "deny", "--manifest-path", File.join(dir, "Cargo.toml"), "--locked", "check", "--config", File.join(root, "deny.toml"))
+    ok = system("cargo", "deny", "--manifest-path", File.join(dir, "Cargo.toml"), "--locked", "--config", File.join(root, "deny.toml"), "check")
     warn "bin/vet_lock --deny: if cargo said the lock needs updating, the vetted lock is stale: run make vet-lock" unless ok
     # cargo-deny has no warning level for a license, so MPL-2.0 is allowed in deny.toml and named here instead: the
     # owner wants to know when the set picks one up, not to be stopped by it.

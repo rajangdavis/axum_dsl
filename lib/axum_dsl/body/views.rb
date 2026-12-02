@@ -196,8 +196,6 @@ module AxumDsl
 
     # The names a view (or its layout) reads that the render's `locals:` does not give, bound without a `locals:`
     # entry (docs/views.md, "Locals without locals:"). For each such name, in this order: a local variable of the
-    # The names a view (or its layout) reads that the render's `locals:` does not give, bound without a `locals:`
-    # entry (docs/views.md, "Locals without locals:"). For each such name, in this order: a local variable of the
     # same name in the route body at the render, else a `view_local` of that name (a controller's entry winning over
     # a top-level one). A name that is both a local variable and a view_local is ambiguous and refused; a name that
     # is neither is left for check_view_locals to refuse. A local variable binds exactly as `locals: { name: name }`

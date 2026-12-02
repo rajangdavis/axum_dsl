@@ -1,4 +1,4 @@
-# expect: `:postgres` is not an adapter yet; `:sqlite` is the only one
+# expect: `:postgres` is not an adapter yet; supported adapters: `:sqlite`, `:mysql`
 server "refuse", version: "0.1.0"
 set :port, 8080
 

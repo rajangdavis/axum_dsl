@@ -10,6 +10,7 @@ once, as it starts, against the real database. `examples/notes/config/applicatio
 
 ```ruby
 database :sqlite, path: "notes.sqlite3", env: "DATABASE_PATH"   # env, when set, replaces path at startup
+schema "db/schema.rb"                                           # optional (autoloaded in trees)
 migrations "db/migrate"                                         # optional
 
 record :Note do
@@ -47,10 +48,17 @@ that is never nil is refused, and so is the bang inside a `transaction` or a law
 
 ## The declarations
 
-- **`database :sqlite, path: "...", env: "..."`**: exactly one. The first argument is the adapter, and
-  `:sqlite` is the only one (any other is refused: "`:postgres` is not an adapter yet; `:sqlite` is the
-  only one"). `path:` is the file, relative to the directory the server runs in; `env:` names a variable that
-  replaces it when it is set and not empty. A `database` that no `query` or `execute` uses is refused.
+- **`database :sqlite, path: "...", env: "..."`** or **`database :mysql, url: "...", env: "...", pool: 32`**:
+  exactly one. The first argument is the adapter (`:sqlite` or `:mysql`; any other is refused).
+  - For **`:sqlite`**: `path:` is the database file relative to the directory the server runs in; `env:` names an
+    environment variable that replaces it when set and non-empty.
+  - For **`:mysql`**: `url:` (starting with `mysql://`) and/or `env:` (e.g. `"DATABASE_URL"`, overriding `url:` at
+    startup when set and non-empty); optional `pool:` sets max connections (default `32`, overridable at runtime
+    with `DATABASE_POOL`). Emits `sqlx 0.8` (`mysql` + `runtime-tokio` + `tls-rustls-ring-webpki`), rewrites
+    `:name` placeholders to `?` at compile time, uses `last_insert_id()` for `insert! ... returning: :id`, and runs
+    `schema "db/schema.rb"` (with idempotent inline `KEY`/`UNIQUE KEY` InnoDB DDL) and `migrations` at startup.
+    SQLite-only features (`cache: :private`, `create_virtual_table` / FTS5, `--console`) are refused on `:mysql`.
+  - A `database` that no `query` or `execute` uses is refused.
 - **`record :Name do ... end`**: the row a query returns. Each `field` has a scalar type (`:string`, `:i64`,
   `:f64`, `:bool`) or `:time` ([below](#time-fields)); `optional: true` marks a column that may be NULL; `list(:Other), from: :query` is a list of
   other rows ([below](#a-list-inside-a-record)). No other `field` option applies. A record
@@ -64,6 +72,7 @@ that is never nil is refused, and so is the bang inside a `transaction` or a law
   must be declared in the file.
 - **`execute :name, args: {...}, sql: "..."`**: a statement that changes data. It takes no `returns:`; a body
   gets the number of rows it changed, an `:i64`.
+- **`schema "db/schema.rb"`**: a Rails `db/schema.rb` file, relative to the app/DSL folder (statically parsed with Prism, never evaluated). Populates the table schema registry and emits idempotent startup DDL (see [Schema (`db/schema.rb`)](#schema-dbschemarb)). In a tree app (`config/application.rbst`), `db/schema.rb` is autoloaded automatically when present.
 - **`migrations "folder"`**: the folder of `*.sql` files, relative to the DSL file (see below).
 
 An argument is one of the scalar types. A `query`, an `execute` and a `record` that nothing uses is refused,
@@ -199,8 +208,9 @@ end
 Before the server accepts a connection it opens the writer thread's connection and, on it:
 
 1. sets `PRAGMA journal_mode=WAL`;
-2. applies the migrations that have not been applied;
-3. prepares every declared statement, so SQL the database rejects (a missing table, a misspelled column)
+2. executes the idempotent DDL generated from `db/schema.rb` (when declared or autoloaded), in a transaction;
+3. applies any `migrations` that have not been applied;
+4. prepares every declared statement, so SQL the database rejects (a missing table, a misspelled column)
    stops the server, and checks that a statement returning `list(:R)` or `:R?` selects exactly the fields of
    `R`, by name and as a set (their order does not matter), and that a scalar statement returns a column.
 
@@ -209,14 +219,29 @@ query, the columns the record is missing and the columns that are not fields of 
 
 ## Checking queries at build time
 
-A wrong column name need not wait for a server and a database. `axum_dsl schema-check app.axum.rb` (or `make schema-check`
+A wrong column name need not wait for a server and a database. `axum_dsl schema-check config/application.rbst` (or `make schema-check`
 for the examples) builds the service and runs the binary with `--schema-check`, which is the startup above on a fresh
-in-memory database: it applies the migrations, prepares every statement and compares each record's columns, with the same
+in-memory database: it applies `db/schema.rb` DDL (when present) and any `migrations`, prepares every statement and compares each record's columns, with the same
 messages. It exits 0 (`schema-check: ok, N statement(s) prepared`), or 2 after printing the message. It reads no settings,
 binds no port, starts none of the writer, reader or checkpointer threads and leaves no file, so it needs no environment
-and no production database. The schema is the `migrations` folder, so an app whose tables come from elsewhere cannot be
+and no production database. The schema comes from `schema "db/schema.rb"` and/or the `migrations` folder, so an app whose tables come from elsewhere cannot be
 checked this way. It needs cargo (the check is the emitted Rust, so what it finds is what the server would), which is why
 it is not part of `axum_dsl check`; `make e2e-schema-check` pins it (`test/e2e_schema_check.sh`).
+
+## Schema (`db/schema.rb`)
+
+A standard Rails `db/schema.rb` file can serve as the single schema source of truth for both the model/relation type registry and startup SQLite DDL, removing the need to duplicate `db/schema.rbst` and hand-written `CREATE TABLE` migrations:
+
+```ruby
+database :sqlite, path: "app.sqlite3", env: "DATABASE_PATH"
+schema "db/schema.rb"
+```
+
+In a tree layout (`config/application.rbst`), placing `db/schema.rb` at the app root autoloads it automatically (an explicit `schema "db/schema.rb"` also works and is not loaded twice). Legacy `db/schema.rbst` remains supported; keeping both `db/schema.rb` and `db/schema.rbst` in the same tree is refused.
+
+The compiler parses `db/schema.rb` statically with Prism—Ruby is never evaluated—supporting `ActiveRecord::Schema[...].define`, `create_table`, column helpers and `t.timestamps`, `t.references` / `t.belongs_to`, `t.index` / `add_index` (including `unique: true` and partial `where:` clauses), `add_foreign_key`, `t.check_constraint` / `add_check_constraint`, and `create_virtual_table` (such as FTS5). Unsupported or dynamic expressions are refused with `FILE:LINE:COL` diagnostics.
+
+At startup (and during `--schema-check`), the generated idempotent `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS` / `CREATE VIRTUAL TABLE IF NOT EXISTS` DDL runs in a transaction before any `migrations "db/migrate"` files. Unique indexes declared in `db/schema.rb` also feed `ActiveRecord::RecordNotUnique` analysis and LSP hover/completion diagnostics.
 
 ## Migrations
 
@@ -375,7 +400,7 @@ the wrong type and `nil` are each refused at the call. A top-level name is decla
 
 **Whose expression.** An `expr` written inside a `model` is that model's own: `{t}` is the model's table (`of:` is implied), and the
 same name on two models is two exprs. An expr that several models share goes in a `concern`, as in Rails (a file
-`models/concerns/timestamps.axum.rb` that `use_dsl` includes):
+`app/models/concerns/timestamps.rbst` that the tree autoloads):
 
 ```ruby
 concern :Timestamps do
@@ -538,6 +563,67 @@ named after the model, `:Room?`), the first row. The statement is named `room_fi
 - Anything else (`find` with no or several arguments, a block, `find_by` with a positional argument, a model with no table) is
   refused. An association receiver, `current_user.rooms.find_by!(...)`, is not a finder of this kind and is unchanged.
 
+### Inline relation chains
+
+Relation chains rooted at a declared `model` constant also work directly inside routes, controllers, `before` filters,
+`current` blocks, `later` blocks, and `transaction` blocks — without declaring a named `query` or `execute` block first.
+Every inline chain compiles statically at compile time into an ordinary prepared statement in `srv["queries"]` (the same
+`Db::Chain`, `Db::Rel`, derived records, `TypeGraph`, `schema-check`, `:sqlite` / `:mysql` dialects, and dead-code pruning
+with zero runtime ORM overhead). Identical chain shapes across routes deduplicate to a single prepared statement.
+
+```ruby
+get "/rooms" do
+  rows = Room.where(archived: false).order(id: :desc).limit(params[:limit]).offset(params[:offset])
+  json(rows)
+end
+
+get "/rooms/:id" do
+  room = Room.where(archived: false).find_by!(id: params[:id])
+  total = Message.where(room_id: room.id).count
+  json(json_object("name" => room.name || "", "messages" => total.to_s))
+end
+
+post "/rooms" do
+  id = Room.create!(name: params[:name], kind: "open", archived: false)
+  json(id)
+end
+
+delete "/rooms/:id" do
+  transaction do
+    Room.where(id: params[:id]).destroy
+  end
+  head(:no_content)
+end
+```
+
+- **Read chains** start at `Model` with any `Db::Chain` steps (`where`, `where.not`, `or`, `joins`, `left_joins`,
+  `includes`, `select`, `order`, `limit`, `last(n)`, `offset`, `distinct`, `none`) and/or declared model `scope`s:
+  - **List (explicit or implicit):** `.all` or ending on a step/scope (`Room.all`, `Room.recent.limit(10)`, `Room.none` for
+    `WHERE 1 = 0`) returns `list(:Model)` (or a derived selection record when `select(...)` is used).
+  - **Single row:** `.first` (`:Model?`), `.first!` (`:Model`, raises `RecordNotFound`), `.last` with no arguments (`:Model?`,
+    ordered by `id DESC` or the reverse of `order(...)`), chained `.find_by(col: v)` / `.find_by!(col: v)`, and
+    `.find_or_create_by(col: v, ...)` (synthesizes a 2-step lookup + dialect-aware `INSERT OR IGNORE` / `INSERT IGNORE` plan).
+  - **Aggregates & scalars:** `.count` (`:i64`), `.exists?` / `.exists?(col: v)` (`:bool`), `.pick(:col)`,
+    `.sum(:col)` (`COALESCE(SUM(col), 0)`, typed `:i64` or `:f64`, refuses non-numeric columns),
+    `.average(:col)` (`AVG(col)`, typed `:f64?`, refuses non-numeric columns),
+    `.minimum(:col)` / `.maximum(:col)` (`MIN`/`MAX`, nilable column type `:i64?` / `:f64?` / `:string?` / `:time?`).
+  - **Scalar lists:** `.pluck(:col)` (`SELECT col FROM ...`) and `.ids` (shorthand for `pluck(:id)`, `list(:i64)`).
+  - **Eager loading:** `.includes(:assoc, ...)` validates each `belongs_to` / `has_many` / `has_one` association at compile
+    time and synthesizes the parent query plus batched child preload SQL (`json_each` on SQLite, `JSON_TABLE` on MySQL).
+- **Write chains** work in routes/controllers, bare statement position, `later` blocks, and `transaction` blocks:
+  - `Model.create!(col: val, ...)` compiles to `insert!(..., returning: :id)` (returning the new `:i64` id on both SQLite and
+    MySQL; or affected rows when the table has no `id` column), honoring `before_create`, `belongs_to default: -> { current(:user) }`,
+    `has_secure_password`, and STI `inherits_from:`.
+  - `Model.where(...).update_all(col: val, ...)`, `Model.where(...).update(col: val, ...)`, `Model.where(...).delete_all`,
+    `Model.where(...).touch` / `touch(:col)` / `touch_all` / `touch_all(:col)` (dialect-aware UTC timestamp on SQLite and MySQL),
+    `Model.where(...).increment!(:col, step = 1)` / `.decrement!(:col, step = 1)` (atomic `SET col = col +/- step`, refuses
+    non-numeric columns), `Model.where(...).becomes!(OtherModel)`, and `Model.where(...).destroy` (which supports
+    `dependent: :destroy`, `:delete_all`, `:nullify`, `:restrict_with_error`, and `:restrict_with_exception` in `Db::Rel`,
+    and enforces running inside a `transaction` whenever the model has `dependent:` associations; `Db::Rel.counter_cache_inc_sql`
+    and `counter_cache_dec_sql` generate parent counter-cache updates).
+- **Arguments & literals:** Static literals stay literals in the SQL; dynamic runtime expressions (`params[:x]`, locals,
+  field reads) become typed bound parameters inferred from the table schema (or `:i64` for `limit`/`offset`/`last(n)`, `:string`
+  for `in_ids`, and inferred scope parameter types).
 ### Class predicates
 
 ```ruby
@@ -849,9 +935,8 @@ Rails' `generate_join_code`, `+=`, `before_create :name`) is refused: declare an
 ## What is not there
 
 - **Other databases.**
- `:sqlite` is the only adapter. The SQLite-specific part is one module
-  (`lib/axum_dsl/db/sqlite.rb`) that the emitter reaches through a few calls, which is where another adapter
-  would go.
+  `:sqlite` (`lib/axum_dsl/db/sqlite.rb`, `rusqlite`) and `:mysql` (`lib/axum_dsl/db/mysql.rb`, `sqlx` MySQL) are supported;
+  `:postgres` is not there yet.
 - **An ORM.** SQL is the interface; a relation block is another way to write the statement, rendered to SQL when the file is compiled.
 - **Nil-able or list arguments**, and bound values other than the four scalar types.
 

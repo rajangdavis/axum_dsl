@@ -2,7 +2,7 @@
 
 Declaring an axum service: its crate, its params groups, its routes and its filters.
 
-_See also: [README](../README.md)._
+_See also: [Getting started](getting-started.md), [Ruby* language guide](ruby-star.md), [Namespaces](namespaces.md), [README](../README.md)._
 
 ## How to declare a service
 
@@ -333,7 +333,7 @@ end
   Rust. See [Sessions](sessions.md).
 - **Bindings** (`use_bindings :name`) load `bindings/NAME.rb`, found next to the DSL file, so bodies call
   its typed functions as `Module.method`. See [Bindings](bindings.md).
-- **Splitting a service into files.** `use_dsl "dsl/routes.axum.rb"` reads a fragment, a file whose one
+- **Splitting a service into files.** `use_dsl "dsl/routes.rbst"` reads a fragment, a file whose one
   top-level call is `fragment do ... end`, and treats its declarations as if they were written at that
   line, so declaration order runs across files. A fragment holds what a file holds. Paths are relative to
   the file that says `use_dsl`, and stay inside the server file's folder; no file is included twice. An
@@ -346,7 +346,7 @@ end
   `db/schema.rbst` when they exist, each folder by path, after the root's own declarations. A file is read as `use_dsl` reads it. The
   order of those files does not change the crate; the order of the filters does, and it is written in one place (see
   [Controllers](controllers.md), "application_controller"). A `use_dsl` of a file the tree autoloads is refused
-  (`app/models/room.rbst is autoloaded in a tree; drop this use_dsl`); a `use_dsl` of any other file still works. A legacy root
+  (`app/models/room.rbst is autoloaded in a tree; drop this use_dsl`); a `use_dsl` of any other file still works (see [Namespaces](namespaces.md)). A legacy root
   (`NAME.axum.rb`) autoloads nothing.
 - **Injected Rust and files.** `rust_crate "heck", "0.5"` adds a Cargo dependency; `rust_item <<~'RS'
   ... RS` injects Rust; `rust_fn :name, args: ..., returns: ...` declares its signature (a body calls it

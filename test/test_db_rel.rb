@@ -111,7 +111,7 @@ class TestDbRel < Minitest::Test
 
   def test_destroy_dependent_mode_and_nesting_errors
     root = rel("rooms").where(eq("id", arg("room_id")))
-    assert_bad(/mode/) { R.destroy(root, [{ table: "messages", fk: "room_id", mode: :nullify }], SCHEMA) }
+    assert_bad(/mode/) { R.destroy(root, [{ table: "messages", fk: "room_id", mode: :bogus }], SCHEMA) }
     nested = { table: "messages", fk: "room_id", mode: :delete_all, dependents: [{ table: "boosts", fk: "message_id", mode: :delete_all }] }
     assert_bad(/dependents/) { R.destroy(root, [nested], SCHEMA) }
   end
@@ -582,5 +582,46 @@ class TestDbRel < Minitest::Test
     assert_nil base.limit
     assert changed.frozen?
     assert base.predicates.frozen?
+  end
+
+  # --- MySQL dialect -----------------------------------------------------------------------------------------------
+
+  def test_mysql_now_and_uuid_and_insert_on_duplicate
+    out = R.insert("rooms", { "name" => R::UUID }, SCHEMA, on_duplicate: :skip, dialect: :mysql)
+    assert_equal(
+      "INSERT IGNORE INTO rooms (name, created_at, updated_at) VALUES (LOWER(UUID()), #{R::NOW_MYSQL.template}, #{R::NOW_MYSQL.template})",
+      out[:sql]
+    )
+    assert_equal({ shape: :execute }, out[:returns])
+  end
+
+  def test_mysql_insert_returning_id_uses_last_insert_id_and_refuses_non_id
+    out = R.insert("notes", { "title" => arg("title") }, SCHEMA, returning: :id, dialect: :mysql)
+    assert_equal "INSERT INTO notes (title) VALUES (:title)", out[:sql]
+    assert_equal({ shape: :scalar, type: :i64, optional: false }, out[:returns])
+    assert_equal true, out[:mysql_last_insert_id]
+
+    assert_bad(/MySQL does not support INSERT \.\.\. RETURNING for non-id column/) do
+      R.insert("notes", { "title" => arg("title") }, SCHEMA, returning: :title, dialect: :mysql)
+    end
+  end
+
+  def test_mysql_update_stamp_uses_null_safe_equality
+    out = R.update(rel("rooms").where(eq("id", arg("id"))), { "name" => arg("name") }, SCHEMA, stamp: true, dialect: :mysql)
+    assert_equal(
+      "UPDATE rooms SET name = :name, updated_at = CASE WHEN NOT (name <=> :name) THEN #{R::NOW_MYSQL.template} ELSE updated_at END WHERE id = :id",
+      out[:sql]
+    )
+  end
+
+  def test_mysql_nocase_in_ids_and_last_derived_alias
+    r = rel("users").where(eq("id", R::InIds.new("ids"))).order_by(R::Order.new(col("name"), false, true))
+    out = R.all(r, SCHEMA, dialect: :mysql)
+    assert_includes out[:sql], "JSON_TABLE(CONCAT('[', :ids, ']'), '$[*]' COLUMNS(value BIGINT PATH '$')) AS _ids"
+    assert_includes out[:sql], "ORDER BY name COLLATE utf8mb4_unicode_ci"
+
+    r_last = rel("users").order_by(R::Order.new(col("name"), false, true)).last_of(5)
+    out_last = R.all(r_last, SCHEMA, dialect: :mysql)
+    assert_includes out_last[:sql], ") AS _last ORDER BY _o1 COLLATE utf8mb4_unicode_ci"
   end
 end

@@ -25,7 +25,7 @@ module AxumDsl
     # no `model` owns the target table.
     class Models
       # The relation operations a scope may not be named after, because it would hide the operation.
-      OPERATIONS = %w[where joins left_joins select order limit first all pick count exists insert update update_all touch touch_all delete delete_all destroy where_exists where_not_exists or last offset distinct insert_from].freeze
+      OPERATIONS = %w[where joins left_joins includes select order limit first all pick count exists sum average minimum maximum pluck ids none find_or_create_by insert update update_all touch touch_all increment decrement delete delete_all destroy where_exists where_not_exists or last offset distinct insert_from].freeze
 
       # A declaration that does not resolve. `word` is the misspelt name and `from` the valid ones, for a "did you
       # mean" hint.
@@ -218,7 +218,12 @@ module AxumDsl
         if decl["kind"] == "belongs_to"
           fk = decl["foreign_key"] || "#{decl['name']}_id"
           require_column(model["table"], fk, who, decl["foreign_key"] ? "" : "; the foreign key is `#{fk}` unless `foreign_key:` says otherwise")
-          return build(decl, target_table: table, target_model: target, foreign_key: fk, owner_key: fk)
+          cc_col = nil
+          if decl["counter_cache"]
+            cc_col = Db::Rel.counter_cache_column(model["table"], decl["counter_cache"])
+            require_column(table, cc_col, who, "; `counter_cache:` expects column `#{cc_col}` on `#{table}`")
+          end
+          return build(decl, target_table: table, target_model: target, foreign_key: fk, owner_key: fk, counter_cache: cc_col)
         end
 
         discriminator = nil
@@ -236,10 +241,11 @@ module AxumDsl
         build(decl, target_table: table, target_model: target, foreign_key: fk, owner_key: "id", discriminator: discriminator)
       end
 
-      def build(decl, target_table:, target_model:, foreign_key: nil, owner_key: nil, discriminator: nil, source: nil)
+      def build(decl, target_table:, target_model:, foreign_key: nil, owner_key: nil, discriminator: nil, source: nil, counter_cache: nil)
         { name: decl["name"], kind: decl["kind"].to_sym, target_table: target_table, target_model: target_model,
           foreign_key: foreign_key, owner_key: owner_key, discriminator: discriminator, through: decl["through"], source: source,
           **(decl["default_current"] ? { default_current: decl["default_current"] } : {}),
+          **(counter_cache ? { counter_cache: counter_cache } : {}),
           dependent: decl["dependent"]&.to_sym, conditions: decl["conditions"], **(decl["derived"] ? { derived: decl["derived"] } : {}) }
       end
 

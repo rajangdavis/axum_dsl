@@ -9,7 +9,7 @@
 #   spec         run the specs against what build made, rebuilding nothing (spec-e2e-X)
 #   e2e-X        build-e2e-X, then spec-e2e-X
 
-.PHONY: schema-check e2e-schema-check probe test-ruby test-ruby-rust test-laws-cargo gen-diff test-diff dsl-check rbi rbi-check rbi-helpers rbi-helpers-check typecheck check-fast check-build check-e2e check e2e e2e-add e2e-validate e2e-assets e2e-csrf e2e-method-override e2e-upload e2e-login e2e-login-rails e2e-views e2e-locales e2e-proxy e2e-case e2e-split e2e-hatches e2e-notes e2e-cable e2e-tls e2e-dev golden golden-update gem-test vet-lock audit deny build spec build-e2e spec-e2e build-e2e-schema-check build-e2e-add build-e2e-validate build-e2e-assets build-e2e-csrf build-e2e-method-override build-e2e-upload build-e2e-views build-e2e-locales build-e2e-proxy build-e2e-case build-e2e-split build-e2e-hatches build-e2e-notes build-e2e-cable build-e2e-login build-e2e-login-rails build-e2e-tls build-e2e-dev spec-e2e-schema-check spec-e2e-add spec-e2e-validate spec-e2e-assets spec-e2e-csrf spec-e2e-method-override spec-e2e-upload spec-e2e-views spec-e2e-locales spec-e2e-proxy spec-e2e-case spec-e2e-split spec-e2e-hatches spec-e2e-notes spec-e2e-cable spec-e2e-login spec-e2e-login-rails spec-e2e-tls spec-e2e-dev
+.PHONY: schema-check e2e-schema-check probe test-ruby test-ruby-rust t-form-helpers t-generators t-routes-report t-credentials t-rrecord-parity t-encrypted-cookies t-http-parity t-rails-test-runner t-solid-batteries-cargo test-laws-cargo test-jiff-cargo test-workspace-cargo test-schema-rb-cargo test-db-mysql-cargo gen-diff test-diff dsl-check rbi rbi-check rbi-helpers rbi-helpers-check typecheck check-fast check-build check-e2e check e2e e2e-add e2e-validate e2e-assets e2e-csrf e2e-method-override e2e-upload e2e-login e2e-login-rails e2e-views e2e-locales e2e-proxy e2e-case e2e-split e2e-hatches e2e-notes e2e-cable e2e-tls e2e-dev golden golden-update gem-test vet-lock audit deny build spec build-e2e spec-e2e build-e2e-schema-check build-e2e-add build-e2e-validate build-e2e-assets build-e2e-csrf build-e2e-method-override build-e2e-upload build-e2e-views build-e2e-locales build-e2e-proxy build-e2e-case build-e2e-split build-e2e-hatches build-e2e-notes build-e2e-cable build-e2e-login build-e2e-login-rails build-e2e-tls build-e2e-dev spec-e2e-schema-check spec-e2e-add spec-e2e-validate spec-e2e-assets spec-e2e-csrf spec-e2e-method-override spec-e2e-upload spec-e2e-views spec-e2e-locales spec-e2e-proxy spec-e2e-case spec-e2e-split spec-e2e-hatches spec-e2e-notes spec-e2e-cable spec-e2e-login spec-e2e-login-rails spec-e2e-tls spec-e2e-dev
 
 # Every cargo invocation shares one target dir, so axum and its dependencies compile once
 # for the whole suite instead of once per generated crate.
@@ -38,14 +38,62 @@ test-ruby:
 t-%:
 	ruby -Ilib -Itest test/test_$(subst -,_,$*).rb
 
+t-form-helpers:
+	ruby -Ilib -Itest test/test_form_helpers.rb
+
+t-generators:
+	ruby -Ilib -Itest test/test_generators.rb
+
+t-routes-report:
+	ruby -Ilib -Itest test/test_routes_report.rb
+
+t-credentials:
+	ruby -Ilib -Itest test/test_credentials.rb
+
+t-rrecord-parity:
+	ruby -Ilib -Itest test/test_rrecord_parity.rb
+
+t-encrypted-cookies:
+	ruby -Ilib -Itest test/test_encrypted_cookies.rb
+
+t-http-parity:
+	ruby -Ilib -Itest test/test_http_parity.rb
+
+t-rails-test-runner:
+	ruby -Ilib -Itest test/test_rails_test_runner.rb
+
+t-solid-batteries-cargo:
+	AXUM_CARGO=1 ruby -Ilib -Itest test/test_solid_batteries.rb
+
 # L5 in Ruby: build a generated crate and drive it over HTTP.
 test-ruby-rust:
 	AXUM_CARGO=1 ruby -Ilib test/test_routes.rb
 	AXUM_CARGO=1 ruby -Ilib test/test_e2e_pin.rb
+	AXUM_CARGO=1 ruby -Ilib -Itest test/test_workspace.rb
+	AXUM_CARGO=1 ruby -Ilib -Itest test/test_db_schema_rb_integration.rb
+	AXUM_CARGO=1 ruby -Ilib -Itest test/test_inline_relations.rb
+	AXUM_CARGO=1 ruby -Ilib -Itest test/test_json_object.rb
+	AXUM_CARGO=1 ruby -Ilib -Itest test/test_solid_batteries.rb
 
 # The examples' laws under cargo: they hold, and planted bugs are caught. Not part of `check` (two crates, minutes).
 test-laws-cargo:
 	AXUM_CARGO=1 ruby -Ilib test/test_laws.rb
+
+# Compiles and runs the shared jiff binding laws under -Dwarnings.
+test-jiff-cargo:
+	AXUM_CARGO=1 ruby -Ilib -Itest test/test_jiff_binding.rb
+
+# Cargo workspace builds (gated out of test-ruby / check-fast).
+test-workspace-cargo:
+	AXUM_CARGO=1 ruby -Ilib -Itest test/test_workspace.rb
+
+# Cargo integration tests for db/schema.rb single schema source of truth.
+test-schema-rb-cargo:
+	AXUM_CARGO=1 ruby -Ilib -Itest test/test_db_schema_rb_integration.rb
+
+# Vet sqlx MySQL lockfile (cargo deny) and cargo check single-crate + workspace MySQL apps under -Dwarnings.
+test-db-mysql-cargo:
+	ruby bin/vet_lock && ruby bin/vet_lock --deny && AXUM_CARGO=1 ruby -Ilib -Itest test/test_db_mysql.rb
 
 # L3: generate Rust tests from the same catalog, then run them.
 gen-diff:
@@ -120,7 +168,6 @@ rbi-helpers:
 rbi-helpers-check:
 	@if [ -z "$(EXAMPLES)" ]; then echo "rbi-helpers-check: no examples yet, nothing to check"; else rm -rf /tmp/axum_dsl_rbi_check && ruby exe/axum_dsl rbi $(EXAMPLES) -o /tmp/axum_dsl_rbi_check && diff -u $(HELPER_RBI_DIR)/dsl_helpers.rbi /tmp/axum_dsl_rbi_check/dsl_helpers.rbi || { echo "$(HELPER_RBI_DIR)/dsl_helpers.rbi is stale: run make rbi-helpers"; exit 1; }; fi
 
-# `bundle exec`: in CI (and for anyone without a global Sorbet) srb is only in the bundle.
 # `bundle exec` because in CI, and for anyone without a global Sorbet, srb is only in
 # the bundle. Override SORBET to run the check another way, or `SORBET=true` to skip it
 # where srb is not installed at all.
@@ -140,7 +187,7 @@ probe:
 
 # L2 golden and the L6 consistency test already run inside test-ruby (the test/test_*.rb glob),
 # so this pair only re-pins the expected Rust after an intended emitter change. golden-update
-# writes; an agent may run it (the owner, 2026-10-16) and shows the golden diff in its report.
+# writes; an agent may run it and show the golden diff in its report.
 # Do not add `golden` to check-fast: test-ruby would run it twice.
 golden:
 	ruby -Ilib test/test_golden.rb

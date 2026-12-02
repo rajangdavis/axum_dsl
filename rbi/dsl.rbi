@@ -118,14 +118,14 @@ class ModelScope
   sig { params(name: Symbol).void }
   def include(name); end
 
-  sig { params(name: Symbol, through: T.nilable(Symbol), dependent: T.nilable(Symbol), table: T.nilable(Symbol), model: T.nilable(T.any(Symbol, String)), foreign_key: T.nilable(Symbol), as: T.nilable(Symbol), default: T.untyped).void }
-  def has_many(name, through: nil, dependent: nil, table: nil, model: nil, foreign_key: nil, as: nil, default: nil); end
+  sig { params(name: Symbol, through: T.nilable(Symbol), dependent: T.nilable(Symbol), table: T.nilable(Symbol), model: T.nilable(T.any(Symbol, String)), foreign_key: T.nilable(Symbol), as: T.nilable(Symbol), default: T.untyped, counter_cache: T.nilable(T.any(Symbol, T::Boolean))).void }
+  def has_many(name, through: nil, dependent: nil, table: nil, model: nil, foreign_key: nil, as: nil, default: nil, counter_cache: nil); end
 
-  sig { params(name: Symbol, body: T.untyped, through: T.nilable(Symbol), dependent: T.nilable(Symbol), table: T.nilable(Symbol), model: T.nilable(T.any(Symbol, String)), foreign_key: T.nilable(Symbol), as: T.nilable(Symbol), default: T.untyped).void }
-  def has_one(name, body = nil, through: nil, dependent: nil, table: nil, model: nil, foreign_key: nil, as: nil, default: nil); end
+  sig { params(name: Symbol, body: T.untyped, through: T.nilable(Symbol), dependent: T.nilable(Symbol), table: T.nilable(Symbol), model: T.nilable(T.any(Symbol, String)), foreign_key: T.nilable(Symbol), as: T.nilable(Symbol), default: T.untyped, counter_cache: T.nilable(T.any(Symbol, T::Boolean))).void }
+  def has_one(name, body = nil, through: nil, dependent: nil, table: nil, model: nil, foreign_key: nil, as: nil, default: nil, counter_cache: nil); end
 
-  sig { params(name: Symbol, through: T.nilable(Symbol), dependent: T.nilable(Symbol), table: T.nilable(Symbol), model: T.nilable(T.any(Symbol, String)), foreign_key: T.nilable(Symbol), as: T.nilable(Symbol), default: T.untyped).void }
-  def belongs_to(name, through: nil, dependent: nil, table: nil, model: nil, foreign_key: nil, as: nil, default: nil); end
+  sig { params(name: Symbol, through: T.nilable(Symbol), dependent: T.nilable(Symbol), table: T.nilable(Symbol), model: T.nilable(T.any(Symbol, String)), foreign_key: T.nilable(Symbol), as: T.nilable(Symbol), default: T.untyped, counter_cache: T.nilable(T.any(Symbol, T::Boolean))).void }
+  def belongs_to(name, through: nil, dependent: nil, table: nil, model: nil, foreign_key: nil, as: nil, default: nil, counter_cache: nil); end
 
   sig { params(name: Symbol).void }
   def has_one_attached(name); end
@@ -254,6 +254,11 @@ class ConcernScope
   def expr(name, type:, sql:, of: nil, args: nil); end
 end
 
+class MailerScope
+  sig { params(name: Symbol, args: T.nilable(T::Hash[Symbol, Symbol]), from: T.nilable(String), blk: T.untyped).void }
+  def email(name, args: nil, from: nil, &blk); end
+end
+
 sig { returns(T::Hash[T.any(Symbol, String), T.untyped]) }
 def errors; end
 
@@ -269,8 +274,8 @@ def html(value, status: nil, content_type: nil); end
 sig { params(value: T.untyped, status: T.nilable(T.any(Integer, Symbol)), content_type: T.nilable(String)).returns(T.untyped) }
 def json(value, status: nil, content_type: nil); end
 
-sig { params(path: String, status: T.nilable(T.any(Integer, Symbol)), notice: T.nilable(Symbol), alert: T.nilable(Symbol)).returns(T.untyped) }
-def redirect_to(path, status: nil, notice: nil, alert: nil); end
+sig { params(path: String, status: T.nilable(T.any(Integer, Symbol)), notice: T.nilable(Symbol), alert: T.nilable(Symbol), allow_other_host: T.nilable(T::Boolean)).returns(T.untyped) }
+def redirect_to(path, status: nil, notice: nil, alert: nil, allow_other_host: nil); end
 
 sig { params(status: T.any(Integer, Symbol), body: T.untyped).returns(T.untyped) }
 def halt(status, body = nil); end
@@ -283,6 +288,9 @@ def render(name = nil, plain: nil, locals: nil, layout: nil, status: nil, conten
 
 sig { params(path: String, status: T.nilable(T.any(Integer, Symbol)), content_type: T.nilable(String), disposition: T.nilable(Symbol)).returns(T.untyped) }
 def send_file(path, status: nil, content_type: nil, disposition: nil); end
+
+sig { params(data: String, status: T.nilable(T.any(Integer, Symbol)), content_type: T.nilable(String), disposition: T.nilable(Symbol), filename: T.nilable(String)).returns(T.untyped) }
+def send_data(data, status: nil, content_type: nil, disposition: nil, filename: nil); end
 
 sig { params(token: String, purpose: String, secret: Symbol, check_expiry: T::Boolean).returns(T.nilable(Integer)) }
 def find_signed(token, purpose:, secret:, check_expiry: false); end
@@ -425,6 +433,12 @@ def headers(headers); end
 sig { params(value: String).returns(T.untyped) }
 def etag(value); end
 
+sig { params(etag: T.nilable(String), last_modified: T.nilable(Integer)).returns(T.untyped) }
+def fresh_when(etag: nil, last_modified: nil); end
+
+sig { params(etag: T.nilable(String), last_modified: T.nilable(Integer)).returns(T::Boolean) }
+def stale?(etag: nil, last_modified: nil); end
+
 sig { params(blk: T.untyped).returns(T.untyped) }
 def transaction(&blk); end
 
@@ -443,17 +457,23 @@ def entry_args(file, name, **args); end
 sig { params(name: Symbol, args: T.untyped).returns(T.untyped) }
 def rust(name, *args); end
 
-sig { params(name: Symbol, signed: T.nilable(T::Boolean), format: T.nilable(Symbol)).returns(T.nilable(String)) }
-def cookie(name, signed: nil, format: nil); end
+sig { params(name: Symbol, signed: T.nilable(T::Boolean), format: T.nilable(Symbol), encrypted: T.nilable(T::Boolean)).returns(T.nilable(String)) }
+def cookie(name, signed: nil, format: nil, encrypted: nil); end
 
-sig { params(name: Symbol, value: String, http_only: T.nilable(T::Boolean), same_site: T.nilable(Symbol), secure: T.nilable(T::Boolean), permanent: T.nilable(T::Boolean), max_age: T.nilable(Integer), signed: T.nilable(T::Boolean), format: T.nilable(Symbol)).returns(T.untyped) }
-def set_cookie(name, value, http_only: nil, same_site: nil, secure: nil, permanent: nil, max_age: nil, signed: nil, format: nil); end
+sig { params(name: Symbol, value: String, http_only: T.nilable(T::Boolean), same_site: T.nilable(Symbol), secure: T.nilable(T::Boolean), permanent: T.nilable(T::Boolean), max_age: T.nilable(Integer), signed: T.nilable(T::Boolean), format: T.nilable(Symbol), encrypted: T.nilable(T::Boolean)).returns(T.untyped) }
+def set_cookie(name, value, http_only: nil, same_site: nil, secure: nil, permanent: nil, max_age: nil, signed: nil, format: nil, encrypted: nil); end
 
 sig { params(name: Symbol).returns(T.untyped) }
 def delete_cookie(name); end
 
 sig { returns(String) }
 def random_token; end
+
+sig { returns(String) }
+def utc_now; end
+
+sig { params(seconds: Integer).returns(String) }
+def utc_ago(seconds); end
 
 sig { returns(String) }
 def request_ip; end
@@ -521,6 +541,15 @@ def flash_now(alert: nil, notice: nil); end
 sig { params(key: String, args: T.untyped).returns(String) }
 def t(key, **args); end
 
+sig { params(job: Symbol, args: T.untyped).returns(Integer) }
+def perform_later(job, **args); end
+
+sig { params(job: Symbol, delay_secs: Integer, args: T.untyped).returns(Integer) }
+def perform_later_in(job, delay_secs, **args); end
+
+sig { params(to: String, subject: String, text: T.nilable(String), html: T.nilable(String), from: T.nilable(String)).returns(T.untyped) }
+def mail(to:, subject:, text: nil, html: nil, from: nil); end
+
 sig { params(name: String, version: String).void }
 def server(name, version:); end
 
@@ -546,8 +575,8 @@ sig { returns(T.untyped) }
 sig { params(name: Symbol, blk: T.proc.bind(ParamsScope).void).void }
 def params(name, &blk); end
 
-sig { params(name: Symbol, origins: T.nilable(T::Array[String]), secs: T.nilable(Integer), forwarded: T.nilable(T::Boolean), per: T.nilable(Integer), burst: T.nilable(Integer), path: T.nilable(String), enabled: T.nilable(Symbol), except: T.nilable(T::Array[String]), security_headers: T.nilable(T::Boolean), version: T.nilable(Symbol), revision: T.nilable(Symbol), etag: T.nilable(T::Boolean), vary_accept: T.nilable(T::Boolean), preload: T.nilable(T::Array[String]), refresh_cookies: T.nilable(T::Array[String]), session_cookie: T.nilable(String), cache_mb: T.nilable(Integer)).void }
-def use_layer(name, origins: nil, secs: nil, forwarded: nil, per: nil, burst: nil, path: nil, enabled: nil, except: nil, security_headers: nil, version: nil, revision: nil, etag: nil, vary_accept: nil, preload: nil, refresh_cookies: nil, session_cookie: nil, cache_mb: nil); end
+sig { params(name: Symbol, origins: T.nilable(T::Array[String]), secs: T.nilable(Integer), forwarded: T.nilable(T::Boolean), per: T.nilable(Integer), burst: T.nilable(Integer), path: T.nilable(String), enabled: T.nilable(Symbol), except: T.nilable(T::Array[String]), security_headers: T.nilable(T::Boolean), version: T.nilable(Symbol), revision: T.nilable(Symbol), etag: T.nilable(T::Boolean), vary_accept: T.nilable(T::Boolean), preload: T.nilable(T.any(T::Array[String], T::Boolean)), refresh_cookies: T.nilable(T::Array[String]), session_cookie: T.nilable(String), cache_mb: T.nilable(Integer), hsts_max_age: T.nilable(T.any(String, Symbol, Integer, Float, T::Boolean)), subdomains: T.nilable(T::Boolean), except_paths: T.nilable(T::Array[String]), enabled_env: T.nilable(String)).void }
+def use_layer(name, origins: nil, secs: nil, forwarded: nil, per: nil, burst: nil, path: nil, enabled: nil, except: nil, security_headers: nil, version: nil, revision: nil, etag: nil, vary_accept: nil, preload: nil, refresh_cookies: nil, session_cookie: nil, cache_mb: nil, hsts_max_age: nil, subdomains: nil, except_paths: nil, enabled_env: nil); end
 
 sig { params(name: Symbol, only: T.nilable(T::Array[Symbol]), except: T.nilable(T::Array[Symbol]), controller: T.nilable(String), params: T.nilable(T.any(Symbol, T::Hash[Symbol, Symbol])), description: T.nilable(T.any(String, T::Hash[Symbol, String])), cache: T.nilable(T.any(Symbol, T::Hash[Symbol, Symbol])), skip: T.nilable(T.any(T::Array[Symbol], T::Hash[Symbol, T::Array[Symbol]])), model: T.nilable(T.any(Symbol, String)), actions: T.nilable(T::Hash[Symbol, Symbol]), blk: T.nilable(T.proc.bind(ResourcesScope).void)).void }
 def resources(name, only: nil, except: nil, controller: nil, params: nil, description: nil, cache: nil, skip: nil, model: nil, actions: nil, &blk); end
@@ -630,11 +659,14 @@ def flash(cookie:, notice: nil, alert: nil); end
 sig { params(locale: Symbol).void }
 def default_locale(locale); end
 
-sig { params(adapter: Symbol, path: String, env: T.nilable(String)).void }
-def database(adapter, path:, env: nil); end
+sig { params(adapter: Symbol, path: T.nilable(String), url: T.nilable(String), env: T.nilable(String), pool: T.nilable(Integer)).void }
+def database(adapter, path: nil, url: nil, env: nil, pool: nil); end
 
 sig { params(path: String).void }
 def migrations(path); end
+
+sig { params(path: String).void }
+def schema(path); end
 
 sig { params(name: Symbol, blk: T.proc.bind(RecordScope).void).void }
 def record(name, &blk); end
@@ -680,6 +712,12 @@ def cmd_fn(name, program:, args:, returns:, argv: nil, pass: nil, async: nil); e
 
 sig { params(name: Symbol, interpreter: String, code: String, args: T::Array[Symbol], returns: Symbol, flag: T.nilable(String), async: T.nilable(T::Boolean)).void }
 def script_fn(name, interpreter:, code:, args:, returns:, flag: nil, async: nil); end
+
+sig { params(name: Symbol, args: T.nilable(T::Hash[Symbol, Symbol]), queue: T.nilable(Symbol), retries: T.nilable(Integer), blk: T.untyped).void }
+def job(name, args: nil, queue: nil, retries: nil, &blk); end
+
+sig { params(name: Symbol, from: String, blk: T.proc.bind(MailerScope).void).void }
+def mailer(name, from:, &blk); end
 
 module Rust
   sig { params(value: Integer).returns(Integer) }

@@ -209,6 +209,18 @@ module AxumDsl
       }
     RS
 
+    BCRYPT_DIGEST_MYSQL = <<~'RS'
+      fn axum_dsl_bcrypt_digest(plain: &str, blank: Option<&str>) -> Result<String, AppError> {
+          if plain.is_empty() {
+              return match blank {
+                  Some(message) => Err(AppError::RecordInvalid(message.to_string())),
+                  None => Ok(String::new()),
+              };
+          }
+          ::bcrypt::hash(plain, 12).map_err(|e| AppError::Other(format!("error: Bcrypt.hash failed: {e}")))
+      }
+    RS
+
     # use_layer :fetch_metadata: a write (anything but GET, HEAD and OPTIONS) from a browser that says it comes from
     # another site is refused. A request without Sec-Fetch-Site (curl, a server) passes.
     FETCH_METADATA = <<~'RS'
@@ -311,7 +323,7 @@ module AxumDsl
     def lines(text) = text.lines.map(&:chomp)
 
     # The runtime functions the file's builtins and layers need, each followed by a blank line.
-    def items(ir)
+    def items(ir, include_bcrypt_digest: true)
       out = []
       add = ->(text) { out.concat(lines(text)) << "" }
       add.call(RANDOM_TOKEN) if builtin?(ir, "random_token")
@@ -325,11 +337,20 @@ module AxumDsl
       add.call(RESPOND_FORMAT) if builtin?(ir, "respond_to")
       add.call(BCRYPT_VERIFY) if builtin?(ir, "bcrypt_verify")
       add.call(BCRYPT_HASH) if builtin?(ir, "bcrypt_hash")
-      add.call(BCRYPT_DIGEST) if builtin?(ir, "bcrypt_digest")
+      add.call(bcrypt_digest_source(ir)) if include_bcrypt_digest && builtin?(ir, "bcrypt_digest")
       add.call(FETCH_METADATA) if ir["layers"].to_a.any? { |l| l["name"] == "fetch_metadata" }
       add.call(REQUIRED_CURRENT) if ir["required_current"]
       add.call(SKIP_MATCH) if ir["filter_skips"]
       out.empty? ? out : ["// sessions runtime (random_token, request_ip, request_base_url, user_agent, Bcrypt, the current and filter helpers): written by the compiler", *out]
+    end
+
+    def bcrypt_digest_source(ir)
+      ir.dig("database", "adapter") == "mysql" ? BCRYPT_DIGEST_MYSQL : BCRYPT_DIGEST
+    end
+
+    # Sync bcrypt helper (emitted in crates/db in workspace mode so runtime stays DB-free).
+    def bcrypt_digest_items(ir)
+      builtin?(ir, "bcrypt_digest") ? [*lines(bcrypt_digest_source(ir)), ""] : []
     end
 
     def current_rust(c)

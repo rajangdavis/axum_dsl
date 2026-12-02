@@ -24,7 +24,7 @@ class TestLspIncremental < Minitest::Test
   # Edit 1 adds a comment line inside an action; edit 2 misspells a declared name there; edit 3 puts the file back.
   def edits
     inside = @original.sub(/^(  def set_room\n)/) { "#{Regexp.last_match(1)}    # edited inside the action\n" }
-    broken = inside.sub("room_for_user!(", "room_for_usr!(")
+    broken = inside.sub("room_page!(", "room_pge!(")
     [inside, broken, @original]
   end
 

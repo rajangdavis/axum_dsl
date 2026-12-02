@@ -319,7 +319,8 @@ module AxumDsl
     def fresh?(bin, out)
       return false unless File.file?(bin)
 
-      inputs = [File.join(out, "Cargo.toml"), File.join(out, "Cargo.lock"), *Dir.glob(File.join(out, "src", "**", "*"))].select { |f| File.file?(f) }
+      inputs = [File.join(out, "Cargo.toml"), File.join(out, "Cargo.lock"), *Dir.glob(File.join(out, "src", "**", "*")),
+                *Dir.glob(File.join(out, "crates", "**", "*"))].select { |f| File.file?(f) }
       inputs.all? { |f| File.mtime(f) <= File.mtime(bin) }
     end
 

@@ -2,7 +2,7 @@
 
 _See also: [The command line](cli.md), [Database](database.md)._
 
-`axum_dsl console app.axum.rb` is a typed counterpart of `rails console` for the queries a service declares. It is
+`axum_dsl console config/application.rbst` is a typed counterpart of `rails console` for the queries a service declares. It is
 read-only and takes named queries only (slice 1): no raw SQL, no writes.
 
 ```

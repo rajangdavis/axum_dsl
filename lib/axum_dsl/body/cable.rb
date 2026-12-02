@@ -22,7 +22,7 @@ module AxumDsl
     # Where a broadcast may be written: a route, a filter, or a channel's callback. The reader refuses the file when
     # no `cable` is declared (Reader#check_broadcast_sites), because the hub is part of that declaration.
     def broadcast_site!(node, what)
-      unless @route || @kind == :cable
+      unless @route || %i[cable job].include?(@kind)
         bad(node, "`#{what}` sends to the Action Cable subscribers: write it in a route, a filter or a channel's block, not in a helper, a `current` or a binding")
       end
       (@flags["broadcast_sites"] ||= []) << node

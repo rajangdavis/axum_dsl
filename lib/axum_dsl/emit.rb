@@ -288,6 +288,55 @@ module AxumDsl
           parse().unwrap_or(0)
       }
     RS
+    UTC_STAMP = <<~'RS'
+      fn axum_dsl_utc_stamp(offset_secs: i64) -> String {
+          let dur = ::std::time::SystemTime::now()
+              .duration_since(::std::time::UNIX_EPOCH)
+              .unwrap_or_default();
+          let total_secs = dur.as_secs() as i64 + offset_secs;
+          let millis = dur.subsec_millis();
+          let days = total_secs.div_euclid(86_400);
+          let sod = total_secs.rem_euclid(86_400);
+          let h = (sod / 3_600) as u32;
+          let mi = ((sod % 3_600) / 60) as u32;
+          let s = (sod % 60) as u32;
+          let z = days + 719_468;
+          let era = z.div_euclid(146_097);
+          let doe = z - era * 146_097;
+          let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+          let y = yoe + era * 400;
+          let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+          let mp = (5 * doy + 2) / 153;
+          let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+          let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+          let y = (if m <= 2 { y + 1 } else { y }) as u32;
+          let mut buf = [0u8; 23];
+          buf[0] = b'0' + ((y / 1000) % 10) as u8;
+          buf[1] = b'0' + ((y / 100) % 10) as u8;
+          buf[2] = b'0' + ((y / 10) % 10) as u8;
+          buf[3] = b'0' + (y % 10) as u8;
+          buf[4] = b'-';
+          buf[5] = b'0' + (m / 10) as u8;
+          buf[6] = b'0' + (m % 10) as u8;
+          buf[7] = b'-';
+          buf[8] = b'0' + (d / 10) as u8;
+          buf[9] = b'0' + (d % 10) as u8;
+          buf[10] = b' ';
+          buf[11] = b'0' + (h / 10) as u8;
+          buf[12] = b'0' + (h % 10) as u8;
+          buf[13] = b':';
+          buf[14] = b'0' + (mi / 10) as u8;
+          buf[15] = b'0' + (mi % 10) as u8;
+          buf[16] = b':';
+          buf[17] = b'0' + (s / 10) as u8;
+          buf[18] = b'0' + (s % 10) as u8;
+          buf[19] = b'.';
+          buf[20] = b'0' + ((millis / 100) % 10) as u8;
+          buf[21] = b'0' + ((millis / 10) % 10) as u8;
+          buf[22] = b'0' + (millis % 10) as u8;
+          String::from_utf8(buf.to_vec()).unwrap_or_default()
+      }
+    RS
     # Integer(text, 10): strict decimal parsing. Surrounding whitespace, a sign and single underscores
     # between digits are accepted; anything else is an error, as Ruby raises ArgumentError. i64 result,
     # with an overflow error instead of a bignum. Pasted into the shim test file like STR_TO_I.
@@ -383,6 +432,83 @@ module AxumDsl
               copied = i + c.len_utf8();
           }
           out.push_str(&input[copied..]);
+      }
+    RS
+
+    # Direct-buffer JSON serialization helpers for json_object(...): escapes strings per RFC 8259 and
+    # formats integers and floats directly into the caller's String buffer with zero serde_json::Value
+    # tree allocations. Non-finite f64 values (NaN / Inf) serialize as null, matching serde_json::json!.
+    JSON_OBJECT_HELPERS = <<~'RS'
+      #[allow(dead_code)]
+      fn axum_dsl_json_push_str(out: &mut String, s: &str) {
+          out.push('"');
+          let bytes = s.as_bytes();
+          let mut start = 0usize;
+          for (i, &b) in bytes.iter().enumerate() {
+              let esc: &str = match b {
+                  b'"' => "\\\"",
+                  b'\\' => "\\\\",
+                  b'\n' => "\\n",
+                  b'\r' => "\\r",
+                  b'\t' => "\\t",
+                  0x08 => "\\b",
+                  0x0c => "\\f",
+                  0x00..=0x1f => {
+                      if start < i {
+                          out.push_str(&s[start..i]);
+                      }
+                      const HEX: &[u8; 16] = b"0123456789abcdef";
+                      let seq = [b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0x0f) as usize]];
+                      out.push_str(std::str::from_utf8(&seq).unwrap());
+                      start = i + 1;
+                      continue;
+                  }
+                  _ => continue,
+              };
+              if start < i {
+                  out.push_str(&s[start..i]);
+              }
+              out.push_str(esc);
+              start = i + 1;
+          }
+          if start < bytes.len() {
+              out.push_str(&s[start..]);
+          }
+          out.push('"');
+      }
+
+      #[allow(dead_code)]
+      fn axum_dsl_json_push_i64(out: &mut String, v: i64) {
+          let mut buf = [0u8; 20];
+          let mut i = buf.len();
+          let neg = v < 0;
+          let mut n: u64 = if neg { v.wrapping_neg() as u64 } else { v as u64 };
+          loop {
+              i -= 1;
+              buf[i] = b'0' + (n % 10) as u8;
+              n /= 10;
+              if n == 0 {
+                  break;
+              }
+          }
+          if neg {
+              i -= 1;
+              buf[i] = b'-';
+          }
+          out.push_str(std::str::from_utf8(&buf[i..]).unwrap());
+      }
+
+      #[allow(dead_code)]
+      fn axum_dsl_json_push_f64(out: &mut String, v: f64) {
+          if !v.is_finite() {
+              out.push_str("null");
+              return;
+          }
+          let start = out.len();
+          let _ = ::std::fmt::Write::write_fmt(out, format_args!("{v}"));
+          if !out.as_bytes()[start..].iter().any(|&b| b == b'.' || b == b'e' || b == b'E') {
+              out.push_str(".0");
+          }
       }
     RS
 
@@ -507,8 +633,36 @@ module AxumDsl
 
     module_function
 
+    # Whether a declared crate is covered by the vetted dependency set: a shared binding crate at its vetted
+    # version that has already been resolved into VETTED_LOCK (never a crate with custom features or default_features).
+    def vetted_crate?(crate)
+      return false if crate.key?("features") || crate.key?("default_features")
+      return false unless R2rCore.vetted_binding_crate?(crate["name"], crate["version"])
+
+      vetted_lock_has?(crate["name"])
+    end
+
+    def vetted_lock_has?(name)
+      return false unless File.file?(VETTED_LOCK)
+
+      mtime = File.mtime(VETTED_LOCK)
+      if @vetted_lock_mtime != mtime
+        @vetted_lock_names = Lockfile.parse(File.read(VETTED_LOCK)).map { |p| p["name"] }.uniq
+        @vetted_lock_mtime = mtime
+      end
+      @vetted_lock_names.include?(name)
+    end
+
+    # Whether the vetted lock covers every crate the server declares. Only an unvetted rust_crate (or a binding
+    # crate not yet resolved into VETTED_LOCK) leaves it; such a server is not pinned and cargo runs without --locked.
+    def pinned?(ir)
+      ir["crates"].to_a.all? { |c| vetted_crate?(c) }
+    end
+
     def files(ir, src)
       CompositeTypes::Opaque.reset(ir["opaque_types"].to_a) # Emit holds no state: the types a binding owns come from the IR
+      return EmitWorkspace.files(ir, src) if ir["workspace"]
+
       main, map = main_rs(ir, src)
       files = { "Cargo.toml" => cargo(ir), R2rCore::Toolchain::FILE => R2rCore::Toolchain::TEXT, "src/main.rs" => main, CargoBuild::MAP => "#{JSON.pretty_generate(map)}\n" }
       ir["modules"].to_a.each { |m| files["src/#{m['name']}.rs"] = m["source"] }
@@ -535,11 +689,11 @@ module AxumDsl
 
         [dependencies]
         axum = { version = "0.8", default-features = false, features = [#{axum_features(ir).map { |f| "\"#{f}\"" }.join(", ")}] }
-        tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"#{ir["database"] && Sessions.tokio_features(ir).empty? ? ", \"sync\"" : ""}#{Sessions.tokio_features(ir)}#{SendFile.tokio_features(ir)}#{Multipart.tokio_features(ir)}#{Cable.tokio_features(ir)}] }
+        tokio = { version = "1", features = [#{tokio_features_line(ir)}] }
         serde = { version = "1", features = ["derive"] }
         #{serde_json_dep(ir)}
         anyhow = "1"
-        tikv-jemallocator = "0.6"#{regex_dep(ir)}#{tower_http_dep(ir)}#{tracing_deps(ir)}#{crate_deps(ir)}#{database_deps(ir)}#{dependency_lines(Cookies.deps(ir), SignedId.deps(ir), Sessions.deps(ir), Sanitize.deps(ir), ResponseCache.deps(ir), Front.deps(ir), Multipart.deps(ir), Opengraph.deps(ir), ImageVariant.deps(ir), WebPush.deps(ir), Webhook.deps(ir))}
+        tikv-jemallocator = "0.6"#{regex_dep(ir)}#{tower_http_dep(ir)}#{tracing_deps(ir)}#{crate_deps(ir)}#{database_deps(ir)}#{dependency_lines(Cookies.deps(ir), SignedId.deps(ir), Sessions.deps(ir), Sanitize.deps(ir), ResponseCache.deps(ir), Front.deps(ir), Multipart.deps(ir), Opengraph.deps(ir), ImageVariant.deps(ir), WebPush.deps(ir), Webhook.deps(ir), Mailers.deps(ir))}
 
         #{laws_dev_dep(ir)}[target.'cfg(target_os = "linux")'.dependencies]
         libc = "0.2"
@@ -607,6 +761,34 @@ module AxumDsl
     # The runtime modules' Cargo lines, with a line two modules both need written once. The modules each
     # lead their line with a newline so an absent one adds nothing; this reassembles the non-empty lines
     # in their original order.
+    def tokio_features_line(ir)
+      raw = '"rt-multi-thread", "macros", "net", "signal"' \
+            "#{ir['database'] && Sessions.tokio_features(ir).empty? ? ', "sync"' : ''}" \
+            "#{Sessions.tokio_features(ir)}#{SendFile.tokio_features(ir)}#{Multipart.tokio_features(ir)}#{Cable.tokio_features(ir)}#{Jobs.tokio_features(ir)}"
+      raw.scan(/"[^"]+"/).uniq.join(", ")
+    end
+
+    # Renders lowered job bodies into `body_rust` for Jobs.runtime_items / Jobs.worker_items.
+    def prepare_jobs_ir(ir)
+      return ir unless Jobs.used?(ir)
+
+      jobs = ir["jobs"].to_a.map do |job|
+        next job if job["body_rust"]
+
+        body = job["body"]
+        rust = if body
+                 lines = body["locals"].to_a.dup
+                 expr = body["expr"].to_s.strip
+                 lines << "let _ = #{expr};" unless expr.empty? || expr == "()"
+                 lines.join("\n")
+               else
+                 ""
+               end
+        job.merge("body_rust" => rust)
+      end
+      ir.merge("jobs" => jobs)
+    end
+
     def dependency_lines(*groups)
       groups.join.lines.map(&:chomp).reject(&:empty?).uniq.map { |line| "\n#{line}" }.join
     end
@@ -703,10 +885,10 @@ module AxumDsl
     # :rack_defaults (RackDefaults) is first, so innermost: it sees the body before :compression encodes it, which
     # is what its ETag digests; a refusal from an outer layer (csrf, fetch_metadata, rate_limit) skips it.
     # :front (Front) is last but :trace: Rack::Deflater and Thruster wrap the whole app, every refusal included.
-    LAYER_ORDER = %w[rack_defaults compression cors timeout csrf fetch_metadata rate_limit private_cache front trace].freeze
+    LAYER_ORDER = %w[rack_defaults compression cors timeout csrf fetch_metadata rate_limit private_cache front force_ssl trace].freeze
     LAYER_FEATURES = { "compression" => "compression-gzip", "cors" => "cors", "timeout" => "timeout",
                        "fetch_metadata" => nil, "csrf" => nil, "rate_limit" => nil, "private_cache" => nil, "rack_defaults" => nil, "front" => nil,
-                       "trace" => "trace" }.freeze
+                       "force_ssl" => nil, "trace" => "trace" }.freeze
 
     def layer?(ir, name) = ir["layers"].to_a.any? { |l| l["name"] == name }
 
@@ -733,6 +915,7 @@ module AxumDsl
       when "private_cache" then "::axum::middleware::from_fn(axum_dsl_private_cache)"
       when "rack_defaults" then RackDefaults.layer_expr
       when "front" then Front.layer_expr
+      when "force_ssl" then ForceSsl.layer_expr
       when "trace" then forwarded?(ir) ? FORWARDED_TRACE : PLAIN_TRACE
       end
     end
@@ -1821,8 +2004,14 @@ module AxumDsl
           o << ""
         end
       end
+      ir["binding_rust_items"].to_a.each do |code|
+        o << "// binding support items (see bindings/): written by the compiler"
+        o.concat(code.lines.map(&:chomp))
+        o << ""
+      end
       ir["binding_fns"].to_a.each do |b|
         o << "// binding function (see bindings/): written by the compiler"
+        o << LAW_ONLY if b["law_only"]
         o.concat(binding_fn(b))
         o << ""
       end
@@ -1833,7 +2022,8 @@ module AxumDsl
       end
       { "str_to_i" => ["String#to_i", STR_TO_I], "str_to_int" => ["Integer(text, 10)", STR_TO_INT],
         "time_number" => ["Time#to_fs(:number)", TIME_NUMBER], "time_iso8601" => ["Time#iso8601", TIME_ISO8601],
-        "time_ms" => ["a :time in milliseconds", TIME_MS] }.each do |key, (what, rust)|
+        "time_ms" => ["a :time in milliseconds", TIME_MS],
+        "utc_stamp" => ["current UTC timestamp (SQLite strftime format)", UTC_STAMP] }.each do |key, (what, rust)|
         next unless ir["helpers"].to_a.include?(key)
 
         o << "// #{what} (Ruby rules, i64 result): written by the compiler"
@@ -1851,6 +2041,11 @@ module AxumDsl
       if ir["html_escape_into"]
         o << "// HTML escaping for a view's `{{ name }}`, written into the render's buffer: written by the compiler"
         o.concat(HTML_ESCAPE_INTO.lines.map(&:chomp))
+        o << ""
+      end
+      if ir["builtins"].to_a.include?("json_object")
+        o << "// Direct-buffer JSON serialization helpers for json_object(...): written by the compiler"
+        o.concat(JSON_OBJECT_HELPERS.lines.map(&:chomp))
         o << ""
       end
       o.concat(Sanitize.items(ir))
@@ -1883,6 +2078,9 @@ module AxumDsl
       o.concat(Multipart.items(ir))
       o.concat([*MethodOverride.runtime, ""]) if MethodOverride.used?(ir)
       o.concat([*FormatExtension.runtime(ir), ""]) if FormatExtension.used?(ir)
+      o.concat([*ForceSsl.runtime_lines(ir), ""]) if ForceSsl.used?(ir)
+      o.concat([*SendFile.send_data_items(ir), ""]) if SendFile.send_data_used?(ir)
+      o.concat([*HttpParity.runtime_lines(ir), ""]) if HttpParity.used?(ir)
       o.concat(Front.items(ir)) if Front.used?(ir)
       o.concat(Front.static_items(ir))
       o.concat(Front.serve_file_items(ir))
@@ -1899,6 +2097,12 @@ module AxumDsl
       if Cable.used?(ir)
         mapped(o, ranges, ir["cable"], "cable `#{ir["cable"]["path"]}`") { o.concat(Cable.items(ir)) }
         o << ""
+      end
+      if Jobs.used?(ir)
+        o.concat(Jobs.runtime_items(prepare_jobs_ir(ir)))
+      end
+      if Mailers.used?(ir)
+        o.concat(Mailers.runtime_items(ir))
       end
       if error_needed?(ir, plan)
         # error_runtime writes the compiler's own 500 helper and the `error` filter's response; when the
@@ -1952,7 +2156,7 @@ module AxumDsl
 
     # Whether the crate needs AppError: a body that can fail, or a database call (which fails with one).
     def app_error_used?(ir, plan)
-      error_needed?(ir, plan) || !!ir["database"] || Cable.used?(ir) || Sessions.currents?(ir) ||
+      error_needed?(ir, plan) || !!ir["database"] || Cable.used?(ir) || Jobs.used?(ir) || Mailers.used?(ir) || Sessions.currents?(ir) ||
         ir["user_helpers"].to_a.any? { |h| h["body"]["fallible"] } ||
         ir["binding_fns"].to_a.any? { |b| b["body"] && b["body"]["fallible"] }
     end
@@ -2018,7 +2222,39 @@ module AxumDsl
       base = b["type"] == "response" ? b["expr"] : "#{Body::INTO}(#{b['expr']})"
       headers = b["headers"].to_a
       computed = b["computed_headers"].to_a
-      return base if b["status"].nil? && headers.empty? && computed.empty? && b["etag"].nil? && !b["errors"] && !b["cookies"]
+      return base if b["status"].nil? && headers.empty? && computed.empty? && b["etag"].nil? && b["fresh_when"].nil? && !b["errors"] && !b["cookies"]
+
+      if (fw = b["fresh_when"])
+        inner = ["let mut __stated = #{base};"]
+        if b["status"]
+          inner << "*__stated.status_mut() = #{b['status']};"
+        elsif b["errors"]
+          inner << "if !#{Body::ERRORS_MAP}.is_empty() { *__stated.status_mut() = ::axum::http::StatusCode::BAD_REQUEST; }"
+        end
+        inner.concat(header_inserts(headers, "__stated"))
+        computed.each_with_index do |(name, _), i|
+          inner << "if let Some(Ok(__header_value)) = __header_#{i}.as_deref().map(::axum::http::HeaderValue::from_str) {"
+          inner << "    __stated.headers_mut().insert(::axum::http::HeaderName::from_static(#{AxumDsl.rstr(name.to_s.downcase)}), __header_value);"
+          inner << "}"
+        end
+        inner << "axum_dsl_apply_freshness_headers(&mut __stated, __fresh_etag.as_deref(), __fresh_lm);"
+        inner << "axum_dsl_apply_cookies(&mut __stated, &__cookies);" if b["cookies"] && !b["fallible"]
+        inner << "__stated"
+        prelude = [
+          "let __fresh_etag: Option<String> = #{fw['etag']};",
+          "let __fresh_lm: Option<i64> = #{fw['last_modified']};"
+        ]
+        computed.each_with_index { |(_, value), i| prelude << "let __header_#{i} = #{value};" }
+        nm_lines = b["cookies"] && !b["fallible"] ? ["        axum_dsl_apply_cookies(&mut __nm, &__cookies);", "        __nm"] : ["        __nm"]
+        nm_mut = b["cookies"] && !b["fallible"] ? "mut " : ""
+        return ["{ #{prelude.first}",
+                *prelude.drop(1).map { |l| "    #{l}" },
+                "    if let Some(#{nm_mut}__nm) = axum_dsl_fresh_when_method(&__method, &__headers, __fresh_etag.as_deref(), __fresh_lm) {",
+                *nm_lines,
+                "    } else {",
+                *inner.map { |l| "        #{l}" },
+                "    } }"].join("\n")
+      end
 
       # The etag value and a computed header's value are statements before the body's last expression, so they are
       # computed before the response value is built: a local the response moves is still there to borrow.
@@ -2370,7 +2606,8 @@ module AxumDsl
       end
       files = ir["serve_files"].to_a.select { |f| f["skip"].to_a.include?(name) }.flat_map { |f| [["get", f["path"]], ["head", f["path"]]] }
       cable = Cable.used?(ir) ? [["get", ir["cable"]["path"]]] : [] # the endpoint authenticates itself, so no named filter runs for it
-      (routes + statics + files + cable).uniq
+      mailers = Mailers.skip_entries(ir) # dev inbox/previews fail closed with 404 in prod, so named filters must not block them in dev/test
+      (routes + statics + files + cable + mailers).uniq
     end
 
     # One condition per skipped method/path, joined with `||` by before_fn. No parentheses: `&&` binds tighter
@@ -2458,6 +2695,7 @@ module AxumDsl
       end
       # the database is opened, migrated and checked before the first request can arrive, like the settings
       start += Db.backend(ir["database"]["adapter"]).start_lines if ir["database"]
+      start.concat(Jobs.start_lines(ir)) if Jobs.used?(ir)
       chain = ["axum::Router::new()"]
       plan["routes"].each_with_index do |entry, i|
         handler = entry["route"]["cache"] ? "route_#{i + 1}.layer(#{ResponseCache.serve_layer_expr(entry['route']['path'])})" : "route_#{i + 1}"
@@ -2476,6 +2714,7 @@ module AxumDsl
       end
       chain << ".route(#{AxumDsl.rstr(ir['openapi']['path'])}, axum::routing::get(openapi_json))" if ir["openapi"]
       chain << ".route(#{AxumDsl.rstr(ir['cable']['path'])}, axum::routing::get(axum_dsl_cable))" if Cable.used?(ir)
+      chain.concat(Mailers.router_lines(ir)) if Mailers.used?(ir)
       ir["statics"].to_a.each_with_index do |s, i|
         service = "::tower_http::services::ServeDir::new(#{AxumDsl.rstr(s['dir'])}).append_index_html_on_directories(true)"
         # A mount with a fingerprint or a max-age sends its files' headers through a router of its own (Front.static_items).
@@ -2526,6 +2765,15 @@ module AxumDsl
 
     # main after its router: the port and bind address (the environment wins over `set`), the listener, and serve
     # with the graceful shutdown.
+    def graceful_shutdown_expr(ir)
+      stops = []
+      stops << Cable.stop_call if Cable.used?(ir)
+      stops << Jobs.stop_call(ir) if Jobs.used?(ir)
+      return "shutdown_signal()" if stops.empty?
+
+      "async {\n            shutdown_signal().await;\n#{stops.map { |s| "            #{s};" }.join("\n")}\n        }"
+    end
+
     def main_tail(ir)
       [
         # the environment wins over `set :port`/`set :bind`; a PORT that is not a port is refused like a
@@ -2543,7 +2791,7 @@ module AxumDsl
         "    let bind = std::env::var(\"BIND\").unwrap_or_else(|_| #{AxumDsl.rstr(bind_default(ir))}.to_string());",
         *listener_lines(ir),
         "    axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>())",
-        "        .with_graceful_shutdown(#{Cable.used?(ir) ? "async {\n            shutdown_signal().await;\n            #{Cable.stop_call};\n        }" : "shutdown_signal()"})",
+        "        .with_graceful_shutdown(#{graceful_shutdown_expr(ir)})",
         "        .await?;",
         "    Ok(())",
         "}"

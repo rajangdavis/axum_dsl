@@ -88,20 +88,27 @@ module AxumDsl
         def last_of(n) = with(limit: n, tail: true)
         def offset_by(n) = with(offset: n)
         def distinctly = with(distinct: true)
+        def none = where(RawPred.new("1 = 0"))
       end
 
-      # The time stamp SQLite writes into created_at and updated_at.
+      # The time stamp SQLite / MySQL write into created_at and updated_at (YYYY-MM-DD HH:MM:SS.mmm UTC).
       NOW = Expr.new("strftime('%Y-%m-%d %H:%M:%f', 'now')", :string, nil).freeze
+      NOW_MYSQL = Expr.new("LEFT(DATE_FORMAT(UTC_TIMESTAMP(6), '%Y-%m-%d %H:%i:%s.%f'), 23)", :string, nil).freeze
 
-      # A random version 4 UUID, as SQLite writes one (`Random.uuid` of a `before_create`).
+      # A random version 4 UUID, as SQLite / MySQL write one (`Random.uuid` of a `before_create`).
       UUID = Expr.new("lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-' || " \
                       "substr('89ab', (abs(random()) % 4) + 1, 1) || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6)))", :string, nil).freeze
+      UUID_MYSQL = Expr.new("LOWER(UUID())", :string, nil).freeze
 
       OPS = %w[> >= < <= <> LIKE].freeze
+      NUMERIC_TYPES = %i[i64 i32 f64].freeze
+      ORDERABLE_TYPES = %i[i64 i32 f64 string time].freeze
+      TIMESTAMP_TYPES = %i[time string].freeze
+      DEPENDENT_MODES = %i[destroy delete_all nullify restrict_with_error restrict_with_exception].freeze
 
       # What one statement is rendered against: the relation, the schema, whether any join makes columns
-      # qualified, and the table behind each name or alias the relation uses.
-      Ctx = Struct.new(:rel, :schema, :joined, :refs)
+      # qualified, the table behind each name or alias the relation uses, and the SQL dialect (:sqlite or :mysql).
+      Ctx = Struct.new(:rel, :schema, :joined, :refs, :dialect)
 
       module_function
 
@@ -109,20 +116,20 @@ module AxumDsl
         Relation.new(table.to_s, table_alias&.to_s, [].freeze, [].freeze, nil, [].freeze, nil, nil, false, false).freeze
       end
 
-      def first(rel, schema)
+      def first(rel, schema, dialect: :sqlite)
         err("last gives a list; it can not be the first row") if rel.tail
-        rows(rel.with(limit: 1), schema, :one)
+        rows(rel.with(limit: 1), schema, :one, dialect: dialect)
       end
 
-      def all(rel, schema)
-        rows(rel, schema, :list)
+      def all(rel, schema, dialect: :sqlite)
+        rows(rel, schema, :list, dialect: dialect)
       end
 
       # One optional scalar: the value given, from the first row. An AGGREGATE value (`group_concat`, alone or inside
       # `coalesce`) is read over the whole relation, which always gives exactly one row, so it takes no order, limit,
       # offset or distinct and is optional only when its own type says so: `coalesce(group_concat(x), "")` never is.
-      def pick(rel, value, schema)
-        ctx = build_ctx(rel, schema)
+      def pick(rel, value, schema, dialect: :sqlite)
+        ctx = build_ctx(rel, schema, dialect: dialect)
         type, optional = type_of(value, ctx)
         if aggregate?(value)
           err("a pick of an aggregate takes a relation without order, limit, offset or distinct (it reads the whole relation)") unless rel.orders.empty? && rel.limit.nil? && rel.offset.nil? && !rel.distinct && !rel.tail
@@ -139,42 +146,108 @@ module AxumDsl
         value.name.to_s.casecmp?("group_concat") || (value.name.to_s.casecmp?("coalesce") && aggregate?(value.args.first))
       end
 
-      def count(rel, schema)
-        ctx = build_ctx(rel, schema)
+      def count(rel, schema, dialect: :sqlite)
+        ctx = build_ctx(rel, schema, dialect: dialect)
         err("count takes a relation without order or limit") unless rel.orders.empty? && rel.limit.nil?
         err("count takes a relation without distinct") if rel.distinct
         { sql: select_sql(ctx, ["COUNT(*)"]), returns: { shape: :scalar, type: :i64, optional: false } }
       end
 
-      def exists(rel, schema)
-        ctx = build_ctx(rel, schema)
+      def exists(rel, schema, dialect: :sqlite)
+        ctx = build_ctx(rel, schema, dialect: dialect)
         err("exists takes a relation without order or limit") unless rel.orders.empty? && rel.limit.nil?
         err("exists takes a relation without distinct") if rel.distinct
         { sql: "SELECT EXISTS(#{select_sql(ctx, ['1'])})", returns: { shape: :scalar, type: :bool, optional: false } }
       end
 
+      def sum(rel, value, schema, dialect: :sqlite)
+        ctx = build_ctx(rel, schema, dialect: dialect)
+        check_aggregate_rel!(rel, "sum")
+        type, = type_of(value, ctx)
+        err("sum takes a numeric column (:i64 or :f64), got :#{type}") unless NUMERIC_TYPES.include?(type)
+        out_type = type == :f64 ? :f64 : :i64
+        { sql: select_sql(ctx, ["COALESCE(SUM(#{value_sql(value, ctx)}), 0)"]),
+          returns: { shape: :scalar, type: out_type, optional: false } }
+      end
+
+      def average(rel, value, schema, dialect: :sqlite)
+        ctx = build_ctx(rel, schema, dialect: dialect)
+        check_aggregate_rel!(rel, "average")
+        type, = type_of(value, ctx)
+        err("average takes a numeric column (:i64 or :f64), got :#{type}") unless NUMERIC_TYPES.include?(type)
+        { sql: select_sql(ctx, ["AVG(#{value_sql(value, ctx)})"]),
+          returns: { shape: :scalar, type: :f64, optional: true } }
+      end
+
+      def minimum(rel, value, schema, dialect: :sqlite)
+        ctx = build_ctx(rel, schema, dialect: dialect)
+        check_aggregate_rel!(rel, "minimum")
+        type, = type_of(value, ctx)
+        err("minimum takes an orderable column (:i64, :f64, :string, or :time), got :#{type}") unless ORDERABLE_TYPES.include?(type)
+        { sql: select_sql(ctx, ["MIN(#{value_sql(value, ctx)})"]),
+          returns: { shape: :scalar, type: type, optional: true } }
+      end
+
+      def maximum(rel, value, schema, dialect: :sqlite)
+        ctx = build_ctx(rel, schema, dialect: dialect)
+        check_aggregate_rel!(rel, "maximum")
+        type, = type_of(value, ctx)
+        err("maximum takes an orderable column (:i64, :f64, :string, or :time), got :#{type}") unless ORDERABLE_TYPES.include?(type)
+        { sql: select_sql(ctx, ["MAX(#{value_sql(value, ctx)})"]),
+          returns: { shape: :scalar, type: type, optional: true } }
+      end
+
+      def pluck(rel, value, schema, dialect: :sqlite)
+        ctx = build_ctx(rel, schema, dialect: dialect)
+        err("pluck can not be combined with last") if rel.tail
+        err("an aggregate can not be the value of a pluck; use pick instead") if aggregate?(value)
+        type, optional = type_of(value, ctx)
+        { sql: select_sql(ctx, [value_sql(value, ctx)]),
+          returns: { shape: :scalar_list, type: type, optional: optional } }
+      end
+
+      def ids(rel, schema, dialect: :sqlite)
+        pluck(rel, Col.new(nil, "id"), schema, dialect: dialect)
+      end
+
+      def check_aggregate_rel!(rel, name)
+        err("#{name} takes a relation without order, limit, offset or distinct") unless rel.orders.empty? && rel.limit.nil? && rel.offset.nil? && !rel.distinct && !rel.tail
+      end
+
       # created_at and updated_at are appended with NOW (created_at first) when the table has them and the caller
       # gave no value.
-      def insert(table, values, schema, returning: nil, on_duplicate: nil)
+      def insert(table, values, schema, returning: nil, on_duplicate: nil, dialect: :sqlite)
         table = table.to_s
-        ctx = build_ctx(from(table), schema)
+        ctx = build_ctx(from(table), schema, dialect: dialect)
         cols = table_columns(schema, table)
         given = values.to_h { |k, v| [k.to_s, v] }
         given.each_key { |k| column_of(cols, table, k) }
         %w[created_at updated_at].each { |s| given[s] = NOW if has_column?(cols, s) && !given.key?(s) }
         err("insert into `#{table}` needs at least one value") if given.empty?
-        sql = "#{insert_into(on_duplicate)} #{table} (#{given.keys.join(', ')}) VALUES (#{given.values.map { |v| value_sql(v, ctx) }.join(', ')})"
+        sql = "#{insert_into(on_duplicate, dialect: dialect)} #{table} (#{given.keys.join(', ')}) VALUES (#{given.values.map { |v| value_sql(v, ctx) }.join(', ')})"
         returns = { shape: :execute }
+        mysql_last_insert_id = false
         if returning
-          returns = { shape: :scalar, type: column_of(cols, table, returning.to_s)[:type], optional: false }
-          sql += " RETURNING #{returning}"
+          col_info = column_of(cols, table, returning.to_s)
+          returns = { shape: :scalar, type: col_info[:type], optional: false }
+          if ctx.dialect == :mysql
+            if returning.to_s == "id" && col_info[:type] == :i64
+              mysql_last_insert_id = true
+            else
+              err("MySQL does not support INSERT ... RETURNING for non-id column `#{returning}`")
+            end
+          else
+            sql += " RETURNING #{returning}"
+          end
         end
-        { sql: sql, returns: returns }
+        out = { sql: sql, returns: returns }
+        out[:mysql_last_insert_id] = true if mysql_last_insert_id
+        out
       end
 
       # INSERT ... SELECT: `source` is a relation (no selection) whose rows feed the insert, and each value of `values`
       # is rendered against it, so a Col is a column of the source. The stamps are added as `insert` adds them.
-      def insert_from(table, source, values, schema, on_duplicate: nil)
+      def insert_from(table, source, values, schema, on_duplicate: nil, dialect: :sqlite)
         table = table.to_s
         cols = table_columns(schema, table)
         given = values.to_h { |k, v| [k.to_s, v] }
@@ -183,24 +256,23 @@ module AxumDsl
         err("insert_from takes a relation without last") if source.tail
         %w[created_at updated_at].each { |s| given[s] = NOW if has_column?(cols, s) && !given.key?(s) }
         err("insert_from into `#{table}` needs at least one value") if given.empty?
-        ctx = build_ctx(source, schema)
-        sql = "#{insert_into(on_duplicate)} #{table} (#{given.keys.join(', ')}) #{select_sql(ctx, given.values.map { |v| value_sql(v, ctx) })}"
+        ctx = build_ctx(source, schema, dialect: dialect)
+        sql = "#{insert_into(on_duplicate, dialect: dialect)} #{table} (#{given.keys.join(', ')}) #{select_sql(ctx, given.values.map { |v| value_sql(v, ctx) })}"
         { sql: sql, returns: { shape: :execute } }
       end
 
-      def insert_into(on_duplicate)
+      def insert_into(on_duplicate, dialect: :sqlite)
         return "INSERT INTO" unless on_duplicate
 
         err("on_duplicate: takes :skip, not #{on_duplicate.inspect}") unless on_duplicate == :skip
-        "INSERT OR IGNORE INTO"
+        dialect.to_sym == :mysql ? "INSERT IGNORE INTO" : "INSERT OR IGNORE INTO"
       end
 
       # The stamp (last) is added only when the table has updated_at, the caller did not set it and stamp is true.
       # Like Rails' `update`, it moves updated_at only when a value changes: `updated_at = CASE WHEN col IS NOT value
-      # [OR ...] THEN NOW ELSE updated_at END` (SQLite reads every right-hand side from the row as it was, and IS NOT
-      # compares NULL as a value).
-      def update(rel, values, schema, stamp: true)
-        ctx = build_ctx(rel, schema)
+      # [OR ...] THEN NOW ELSE updated_at END` (or `NOT (col <=> value)` on MySQL).
+      def update(rel, values, schema, stamp: true, dialect: :sqlite)
+        ctx = build_ctx(rel, schema, dialect: dialect)
         err("an update can not have joins") if ctx.joined
         cols = table_columns(schema, rel.table)
         sets = values.to_h { |k, v| [k.to_s, v] }
@@ -212,7 +284,9 @@ module AxumDsl
         set_sql = ->(v) { v.is_a?(Lit) && v.value.nil? ? "NULL" : value_sql(v, ctx) }
         assignments = sets.map { |k, v| "#{k} = #{set_sql.call(v)}" }
         if stamp && has_column?(cols, "updated_at") && !sets.key?("updated_at")
-          changed = sets.map { |k, v| "#{k} IS NOT #{set_sql.call(v)}" }.join(" OR ")
+          changed = sets.map do |k, v|
+            ctx.dialect == :mysql ? "NOT (#{k} <=> #{set_sql.call(v)})" : "#{k} IS NOT #{set_sql.call(v)}"
+          end.join(" OR ")
           assignments << "updated_at = CASE WHEN #{changed} THEN #{value_sql(NOW, ctx)} ELSE updated_at END"
         end
         assignments = assignments.join(", ")
@@ -220,38 +294,189 @@ module AxumDsl
           returns: { shape: :execute } }
       end
 
-      def touch(rel, schema)
-        err("`#{rel.table}` has no updated_at to touch") unless has_column?(table_columns(schema, rel.table), "updated_at")
-        update(rel, { "updated_at" => NOW }, schema, stamp: false)
+      def touch(rel, schema, column: nil, dialect: :sqlite)
+        cols = table_columns(schema, rel.table)
+        if column.nil?
+          err("`#{rel.table}` has no updated_at to touch") unless has_column?(cols, "updated_at")
+          return update(rel, { "updated_at" => NOW }, schema, stamp: false, dialect: dialect)
+        end
+        col = column.to_s
+        info = column_of(cols, rel.table, col)
+        err("`touch` column `#{col}` of `#{rel.table}` is :#{info[:type]}, expected :time or :string") unless TIMESTAMP_TYPES.include?(info[:type])
+        sets = { col => NOW }
+        sets["updated_at"] = NOW if col != "updated_at" && has_column?(cols, "updated_at")
+        update(rel, sets, schema, stamp: false, dialect: dialect)
       end
 
-      def delete(rel, schema)
-        ctx = build_ctx(rel, schema)
+      def increment(rel, column, by, schema, stamp: false, dialect: :sqlite)
+        adjust_counter(rel, column, "+", by, schema, verb: "increment!", stamp: stamp, dialect: dialect)
+      end
+
+      def decrement(rel, column, by, schema, stamp: false, dialect: :sqlite)
+        adjust_counter(rel, column, "-", by, schema, verb: "decrement!", stamp: stamp, dialect: dialect)
+      end
+
+      def adjust_counter(rel, column, op, by, schema, verb:, stamp: false, dialect: :sqlite)
+        ctx = build_ctx(rel, schema, dialect: dialect)
+        err("#{verb} can not have joins") if ctx.joined
+        cols = table_columns(schema, rel.table)
+        col = column.to_s
+        info = column_of(cols, rel.table, col)
+        err("#{verb} takes a numeric column (:i64 or :f64), `#{col}` of `#{rel.table}` is :#{info[:type]}") unless NUMERIC_TYPES.include?(info[:type])
+        by_val = by.is_a?(Integer) || by.is_a?(Float) ? Lit.new(by) : by
+        assignments = ["#{col} = #{col} #{op} #{value_sql(by_val, ctx)}"]
+        assignments << "updated_at = #{value_sql(NOW, ctx)}" if stamp && has_column?(cols, "updated_at")
+        { sql: ["UPDATE #{table_ref(rel.table, rel.table_alias)} SET #{assignments.join(', ')}", where_sql(ctx)].compact.join(" "),
+          returns: { shape: :execute } }
+      end
+
+      # Two-step race-safe lookup + insert plan for Rails' `find_or_create_by(col: val, ...)`:
+      # 1) SELECT first matching row (`find_sql`)
+      # 2) On miss: INSERT OR IGNORE / INSERT IGNORE (`insert_sql`), then re-run `find_sql`.
+      def find_or_create_by(rel, attrs, schema, extra_insert: {}, dialect: :sqlite)
+        ctx = build_ctx(rel, schema, dialect: dialect)
+        err("find_or_create_by can not have joins") if ctx.joined
+        cols = table_columns(schema, rel.table)
+        given = attrs.to_h { |k, v| [k.to_s, v] }
+        err("find_or_create_by on `#{rel.table}` needs at least one column: value") if given.empty?
+        given.each_key { |k| column_of(cols, rel.table, k) }
+        lookup_rel = rel
+        given.each { |k, v| lookup_rel = lookup_rel.where(Eq.new(Col.new(nil, k), v)) }
+        insert_vals = {}
+        rel.predicates.each do |p|
+          next unless p.is_a?(Eq) && p.left.is_a?(Col) && p.left.table.nil?
+          next unless p.right.is_a?(Arg) || (p.right.is_a?(Lit) && !p.right.value.nil?)
+          insert_vals[p.left.column.to_s] = p.right
+        end
+        given.each { |k, v| insert_vals[k] = v }
+        extra_insert.each { |k, v| insert_vals[k.to_s] = v }
+        find_res = first(lookup_rel, schema, dialect: dialect)
+        ins_res = insert(rel.table, insert_vals, schema, on_duplicate: :skip, dialect: dialect)
+        {
+          sql: find_res[:sql],
+          find_sql: find_res[:sql],
+          insert_sql: ins_res[:sql],
+          returns: find_res[:returns],
+          sources: find_res[:sources],
+          columns: find_res[:columns],
+          find_or_create: {
+            "table" => rel.table,
+            "find_sql" => find_res[:sql],
+            "insert_sql" => ins_res[:sql],
+            "columns" => insert_vals.keys
+          }
+        }
+      end
+
+      def delete(rel, schema, dialect: :sqlite)
+        ctx = build_ctx(rel, schema, dialect: dialect)
         err("a delete can not have joins") if ctx.joined
         { sql: ["DELETE FROM #{table_ref(rel.table, rel.table_alias)}", where_sql(ctx)].compact.join(" "),
           returns: { shape: :execute } }
       end
 
-      # plan is an Array of `{ table:, fk:, discriminator: { col => 'Value' } or nil, mode: :destroy | :delete_all,
-      # dependents: [...] }`. For each dependent in order, a :destroy one first emits its own dependents
-      # (recursively) and then its own DELETE; a :delete_all one emits its DELETE; the root's DELETE is last. A
-      # dependent's rows are `fk = value` when its parent's rows are exactly `id = value`, else
-      # `fk IN (SELECT id FROM parent WHERE parent's conditions)`; the discriminator comes first.
-      def destroy(rel, plan, schema)
-        ctx = build_ctx(rel, schema)
+      # plan is an Array of `{ table:, fk:, discriminator: { col => 'Value' } or nil,
+      # mode: :destroy | :delete_all | :nullify | :restrict_with_error | :restrict_with_exception, dependents: [...] }`.
+      # For each dependent in order:
+      # - :destroy recursively emits its own dependents and then its own DELETE;
+      # - :delete_all emits its DELETE;
+      # - :nullify emits UPDATE child SET fk = NULL[, discriminator_col = NULL ...] WHERE ...;
+      # - :restrict_with_error / :restrict_with_exception emits a pre-flight SELECT EXISTS(...) check.
+      # The root's DELETE is always last.
+      def destroy(rel, plan, schema, dialect: :sqlite)
+        res = destroy_plan_sql(rel, plan, schema, dialect: dialect)
+        res[:checks].map { |c| c.merge(restrict: c[:mode]) } + res[:statements]
+      end
+
+      def destroy_plan_sql(rel, plan, schema, dialect: :sqlite)
+        ctx = build_ctx(rel, schema, dialect: dialect)
         err("a destroy can not have joins") if ctx.joined
         rows = { sql: conj_sql(rel.predicates, ctx), pk: pk_value(rel, ctx) }
-        out = []
-        destroy_dependents(rel.table, rows, plan, out)
-        out << { sql: delete_from(rel.table, rows[:sql]), returns: { shape: :execute } }
+        checks = []
+        statements = []
+        destroy_dependents(rel.table, rows, plan, statements, checks)
+        statements << { sql: delete_from(rel.table, rows[:sql]), returns: { shape: :execute } }
+        { checks: checks, statements: statements }
+      end
+
+      def destroy_restrict_checks(rel, plan, schema, dialect: :sqlite)
+        destroy_plan_sql(rel, plan, schema, dialect: dialect)[:checks]
+      end
+
+      # Counter-cache helpers for `belongs_to :parent, counter_cache: true | :col_name`.
+      def counter_cache_column(child_table, counter_cache)
+        counter_cache == true ? "#{child_table}_count" : counter_cache.to_s
+      end
+
+      def counter_cache_inc_sql(parent_table, counter_col, schema: nil, id_arg: :parent_id, pk: "id", step: 1, dialect: :sqlite)
+        counter_cache_sql(parent_table, counter_col, "+", schema: schema, id_arg: id_arg, pk: pk, step: step, dialect: dialect)
+      end
+
+      def counter_cache_dec_sql(parent_table, counter_col, schema: nil, id_arg: :parent_id, pk: "id", step: 1, dialect: :sqlite)
+        counter_cache_sql(parent_table, counter_col, "-", schema: schema, id_arg: id_arg, pk: pk, step: step, dialect: dialect)
+      end
+
+      def counter_cache_inc(parent_table, counter_col, schema: nil, id_arg: :parent_id, pk: "id", step: 1, dialect: :sqlite)
+        { sql: counter_cache_inc_sql(parent_table, counter_col, schema: schema, id_arg: id_arg, pk: pk, step: step, dialect: dialect),
+          returns: { shape: :execute } }
+      end
+
+      def counter_cache_dec(parent_table, counter_col, schema: nil, id_arg: :parent_id, pk: "id", step: 1, dialect: :sqlite)
+        { sql: counter_cache_dec_sql(parent_table, counter_col, schema: schema, id_arg: id_arg, pk: pk, step: step, dialect: dialect),
+          returns: { shape: :execute } }
+      end
+
+      def counter_cache_sql(parent_table, counter_col, op, schema: nil, id_arg: :parent_id, pk: "id", step: 1, dialect: :sqlite)
+        _ = dialect
+        table = parent_table.to_s
+        col = counter_col.to_s
+        pk_col = pk.to_s
+        err("counter_cache step must be a positive integer, got #{step.inspect}") unless step.is_a?(Integer) && step.positive?
+        if schema
+          cols = table_columns(schema, table)
+          info = column_of(cols, table, col)
+          err("counter_cache column `#{col}` of `#{table}` must be numeric (:i64 or :f64), got :#{info[:type]}") unless NUMERIC_TYPES.include?(info[:type])
+          column_of(cols, table, pk_col)
+        end
+        "UPDATE #{table} SET #{col} = #{col} #{op} #{step} WHERE #{pk_col} = :#{id_arg}"
+      end
+
+      # Batched preload SQL for `includes(:assoc)` on belongs_to / has_many / has_one associations.
+      # Uses Rel::InIds so SQLite renders `json_each` and MySQL renders `JSON_TABLE`.
+      def preload_query(assoc, schema, arg_name: "ids", dialect: :sqlite)
+        err("preload_query does not support through: association `#{assoc[:name]}`") if assoc[:through]
+        kind = assoc[:kind].to_sym
+        target = assoc[:target_table].to_s
+        parent_key = kind == :belongs_to ? assoc[:foreign_key].to_s : assoc[:owner_key].to_s
+        child_key = kind == :belongs_to ? "id" : assoc[:foreign_key].to_s
+        child_rel = from(target)
+        unless kind == :belongs_to
+          (assoc[:discriminator] || {}).each { |c, v| child_rel = child_rel.where(Eq.new(Col.new(nil, c), Lit.new(v))) }
+          (assoc[:conditions] || {}).each { |c, v| child_rel = child_rel.where(Eq.new(Col.new(nil, c), Lit.new(v))) }
+        end
+        child_rel = child_rel.where(Eq.new(Col.new(nil, child_key), InIds.new(arg_name.to_s)))
+        rendered = all(child_rel, schema, dialect: dialect)
+        {
+          "association" => assoc[:name].to_s,
+          "kind" => kind.to_s,
+          "target_model" => assoc[:target_model],
+          "target_table" => target,
+          "parent_key" => parent_key,
+          "child_key" => child_key,
+          "ids_arg" => arg_name.to_s,
+          "sql" => rendered[:sql],
+          "fields" => rendered[:returns][:fields].map do |f|
+            { "name" => f[:name], "type" => f[:type].to_s, **(f[:optional] ? { "optional" => true } : {}) }
+          end
+        }
       end
 
       # --- rendering --------------------------------------------------------------------------------------------
 
       def err(message) = raise(AxumDsl::CompileError, message)
 
-      def rows(rel, schema, shape)
-        ctx = build_ctx(rel, schema)
+      def rows(rel, schema, shape, dialect: :sqlite)
+        ctx = build_ctx(rel, schema, dialect: dialect)
         items = selection_items(ctx)
         err("an aggregate (group_concat) can only be the value of a pick") if items.any? { |s| aggregate?(s.value) }
         sql = rel.tail ? last_sql(ctx, items) : select_sql(ctx, items.map { |s| item_sql(s, ctx) })
@@ -275,19 +500,22 @@ module AxumDsl
         err("last can not be combined with offset") if rel.offset
         keys = rel.orders.each_with_index.map { |t, i| "#{value_sql(t.value, ctx)} AS _o#{i + 1}" }
         reversed = rel.orders.map { |t| Order.new(t.value, !t.desc, t.nocase) }.freeze
-        inner = select_sql(Ctx.new(rel.with(orders: reversed), ctx.schema, ctx.joined, ctx.refs), items.map { |s| item_sql(s, ctx) } + keys)
-        outer = rel.orders.each_with_index.map { |t, i| ["_o#{i + 1}", (t.nocase ? "COLLATE NOCASE" : nil), (t.desc ? "DESC" : nil)].compact.join(" ") }
-        "SELECT #{items.map { |s| item_name(s) }.join(', ')} FROM (#{inner}) ORDER BY #{outer.join(', ')}"
+        inner = select_sql(Ctx.new(rel.with(orders: reversed), ctx.schema, ctx.joined, ctx.refs, ctx.dialect), items.map { |s| item_sql(s, ctx) } + keys)
+        outer = rel.orders.each_with_index.map { |t, i| ["_o#{i + 1}", (t.nocase ? nocase_sql(ctx) : nil), (t.desc ? "DESC" : nil)].compact.join(" ") }
+        derived_alias = ctx.dialect == :mysql ? " AS _last" : ""
+        "SELECT #{items.map { |s| item_name(s) }.join(', ')} FROM (#{inner})#{derived_alias} ORDER BY #{outer.join(', ')}"
       end
 
-      def build_ctx(rel, schema)
+      def nocase_sql(ctx) = ctx.dialect == :mysql ? "COLLATE utf8mb4_unicode_ci" : "COLLATE NOCASE"
+
+      def build_ctx(rel, schema, dialect: :sqlite)
         refs = {}
         [[rel.table, rel.table_alias], *rel.joins.map { |j| [j.table.to_s, j.table_alias&.to_s] }].each do |table, al|
           ref = al || table
           err("table `#{table}` appears twice in one relation; give one of them an alias") if refs.key?(ref)
           refs[ref] = table
         end
-        Ctx.new(rel, schema, !rel.joins.empty?, refs)
+        Ctx.new(rel, schema, !rel.joins.empty?, refs, dialect.to_sym)
       end
 
       def select_sql(ctx, columns, limit: ctx.rel.limit)
@@ -300,8 +528,8 @@ module AxumDsl
          limit_sql(limit, rel.offset)].compact.join(" ")
       end
 
-      def subquery_sql(rel, schema)
-        ctx = build_ctx(rel, schema)
+      def subquery_sql(rel, schema, dialect: :sqlite)
+        ctx = build_ctx(rel, schema, dialect: dialect)
         items = selection_items(ctx)
         err("a subquery selects exactly one column") unless items.size == 1
         err("a subquery can not use last") if rel.tail
@@ -332,7 +560,7 @@ module AxumDsl
         return nil if ctx.rel.orders.empty?
 
         terms = ctx.rel.orders.map do |t|
-          [value_sql(t.value, ctx), (t.nocase ? "COLLATE NOCASE" : nil), (t.desc ? "DESC" : nil)].compact.join(" ")
+          [value_sql(t.value, ctx), (t.nocase ? nocase_sql(ctx) : nil), (t.desc ? "DESC" : nil)].compact.join(" ")
         end
         "ORDER BY #{terms.join(', ')}"
       end
@@ -401,8 +629,8 @@ module AxumDsl
         corr = [Eq.new(Col.new(ref, join.left.column), join.right)]
         (join.discriminator || {}).each { |c, v| corr << Eq.new(Col.new(ref, c), Lit.new(v)) }
         inner = rel.with(table_alias: al, predicates: (corr + rel.predicates).freeze)
-        refs = ctx.refs.merge(build_ctx(inner, ctx.schema).refs)
-        "#{'NOT ' if pred.negate}EXISTS (#{select_sql(Ctx.new(inner, ctx.schema, true, refs), ['1'])})"
+        refs = ctx.refs.merge(build_ctx(inner, ctx.schema, dialect: ctx.dialect).refs)
+        "#{'NOT ' if pred.negate}EXISTS (#{select_sql(Ctx.new(inner, ctx.schema, true, refs, ctx.dialect), ['1'])})"
       end
 
       def eq_sql(eq, ctx, negate)
@@ -415,8 +643,13 @@ module AxumDsl
         when Array
           err("an empty list can not be compared with IN") if right.empty?
           "#{left} #{within} (#{right.map { |v| value_sql(v, ctx) }.join(', ')})"
-        when Relation then "#{left} #{within} (#{subquery_sql(right, ctx.schema)})"
-        when InIds then "#{left} #{within} (SELECT value FROM json_each('[' || :#{right.arg} || ']'))"
+        when Relation then "#{left} #{within} (#{subquery_sql(right, ctx.schema, dialect: ctx.dialect)})"
+        when InIds
+          if ctx.dialect == :mysql
+            "#{left} #{within} (SELECT value FROM JSON_TABLE(CONCAT('[', :#{right.arg}, ']'), '$[*]' COLUMNS(value BIGINT PATH '$')) AS _ids)"
+          else
+            "#{left} #{within} (SELECT value FROM json_each('[' || :#{right.arg} || ']'))"
+          end
         else "#{left} #{negate ? '<>' : '='} #{value_sql(right, ctx)}"
         end
       end
@@ -429,13 +662,17 @@ module AxumDsl
         when Fn then "#{value.name.to_s.casecmp?('coalesce') ? 'COALESCE' : value.name}(#{value.args.map { |a| value_sql(a, ctx) }.join(', ')})"
         when Raw then value.sql
         when Expr then expr_sql(value, ctx)
-        when Relation then "(#{subquery_sql(value, ctx.schema)})"
+        when Relation then "(#{subquery_sql(value, ctx.schema, dialect: ctx.dialect)})"
         else err("not a usable value here: #{value.inspect}")
         end
       end
 
       # The template with `{t}` as the table and each bound `:name` replaced by the value's SQL.
       def expr_sql(expr, ctx)
+        if ctx.dialect == :mysql
+          expr = NOW_MYSQL if expr.equal?(NOW)
+          expr = UUID_MYSQL if expr.equal?(UUID)
+        end
         sql = expr.template.gsub("{t}") { (expr.table || ctx.rel.table_alias || ctx.rel.table).to_s }
         return sql if expr.binds.nil? || expr.binds.empty?
 
@@ -448,10 +685,10 @@ module AxumDsl
       def lit_sql(value)
         case value
         when String then "'#{value.gsub("'", "''")}'"
-        when Integer then value.to_s
+        when Integer, Float then value.to_s
         when true then "1"
         when false then "0"
-        else err("a literal is a string, an integer or a boolean, not #{value.inspect}; compare with nil through Eq")
+        else err("a literal is a string, an integer, a float or a boolean, not #{value.inspect}; compare with nil through Eq")
         end
       end
 
@@ -489,8 +726,9 @@ module AxumDsl
           case value.value
           when String then [:string, false]
           when Integer then [:i64, false]
+          when Float then [:f64, false]
           when true, false then [:bool, false]
-          else err("a literal in a selection is a string, an integer or a boolean")
+          else err("a literal in a selection is a string, an integer, a float or a boolean")
           end
         else err("can not type #{value.inspect}")
         end
@@ -536,19 +774,36 @@ module AxumDsl
         value_sql(pred.right, ctx)
       end
 
-      def destroy_dependents(parent_table, rows, plan, out)
+      def destroy_dependents(parent_table, rows, plan, out, checks = [])
         plan.each do |dep|
           table = dep[:table].to_s
           mode = dep[:mode]
-          err("a dependent's mode is :destroy or :delete_all, not #{mode.inspect}") unless %i[destroy delete_all].include?(mode)
+          err("a dependent's mode is #{DEPENDENT_MODES.map { |m| ":#{m}" }.join(', ')}, not #{mode.inspect}") unless DEPENDENT_MODES.include?(mode)
           kids = dep[:dependents] || []
-          err("`#{table}` is :delete_all, so it can not have dependents") if mode == :delete_all && !kids.empty?
+          err("`#{table}` is :#{mode}, so it can not have dependents") if mode != :destroy && !kids.empty?
           where = rows[:sql].empty? ? "" : " WHERE #{rows[:sql]}"
           conds = (dep[:discriminator] || {}).map { |c, v| "#{c} = #{lit_sql(v)}" }
           conds << (rows[:pk] ? "#{dep[:fk]} = #{rows[:pk]}" : "#{dep[:fk]} IN (SELECT id FROM #{parent_table}#{where})")
           own = { sql: conds.join(" AND "), pk: nil }
-          destroy_dependents(table, own, kids, out) if mode == :destroy
-          out << { sql: delete_from(table, own[:sql]), returns: { shape: :execute } }
+          case mode
+          when :destroy
+            destroy_dependents(table, own, kids, out, checks)
+            out << { sql: delete_from(table, own[:sql]), returns: { shape: :execute } }
+          when :delete_all
+            out << { sql: delete_from(table, own[:sql]), returns: { shape: :execute } }
+          when :nullify
+            sets = ["#{dep[:fk]} = NULL", *(dep[:discriminator] || {}).keys.map { |c| "#{c} = NULL" }]
+            out << { sql: "UPDATE #{table} SET #{sets.join(', ')} WHERE #{own[:sql]}", returns: { shape: :execute } }
+          when :restrict_with_error, :restrict_with_exception
+            checks << {
+              table: table,
+              fk: dep[:fk].to_s,
+              mode: mode,
+              sql: "SELECT EXISTS(SELECT 1 FROM #{table} WHERE #{own[:sql]})",
+              returns: { shape: :scalar, type: :bool, optional: false },
+              error_message: "Cannot delete record because dependent #{table} exist"
+            }
+          end
         end
       end
 

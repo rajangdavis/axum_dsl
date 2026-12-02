@@ -33,6 +33,7 @@ def sorbet_type(kind)
   return "T::Hash[Symbol, Symbol]" if kind == :sqlargs
   return "T.untyped" if kind == :qreturns # list(:Note), :Note? or :i64: the compiler reads it with Prism
   return "T::Array[String]" if kind == :strs
+  return "T.any(T::Array[String], T::Boolean)" if kind == :strs_or_bool
   return "T.any(Symbol, String)" if kind == :model_name # model :Room, or "Account::Bot"
   return "T.any(Symbol, T::Hash[Symbol, Symbol])" if kind == :camel_or_actions # resources: one group, or one per action
   return "T.any(String, T::Hash[Symbol, String])" if kind == :str_or_actions # resources: one text, or one per action
@@ -120,8 +121,8 @@ BODY_SURFACE = {
          "def html(value, status: nil, content_type: nil); end"],
   json: ["sig { params(value: T.untyped, status: T.nilable(T.any(Integer, Symbol)), content_type: T.nilable(String)).returns(T.untyped) }",
          "def json(value, status: nil, content_type: nil); end"],
-  redirect_to: ["sig { params(path: String, status: T.nilable(T.any(Integer, Symbol)), notice: T.nilable(Symbol), alert: T.nilable(Symbol)).returns(T.untyped) }",
-                "def redirect_to(path, status: nil, notice: nil, alert: nil); end"],
+  redirect_to: ["sig { params(path: String, status: T.nilable(T.any(Integer, Symbol)), notice: T.nilable(Symbol), alert: T.nilable(Symbol), allow_other_host: T.nilable(T::Boolean)).returns(T.untyped) }",
+                "def redirect_to(path, status: nil, notice: nil, alert: nil, allow_other_host: nil); end"],
   halt: ["sig { params(status: T.any(Integer, Symbol), body: T.untyped).returns(T.untyped) }",
          "def halt(status, body = nil); end"],
   # head(status) is Rails' `head :forbidden`: an empty text/html response from the action. The HEAD route verb
@@ -140,6 +141,9 @@ BODY_SURFACE = {
   # runs. The content type is required because the compiler does not guess one from the path.
   send_file: ["sig { params(path: String, status: T.nilable(T.any(Integer, Symbol)), content_type: T.nilable(String), disposition: T.nilable(Symbol)).returns(T.untyped) }",
               "def send_file(path, status: nil, content_type: nil, disposition: nil); end"],
+  # send_data(data, content_type:, filename:, disposition:, status:): in-memory download response.
+  send_data: ["sig { params(data: String, status: T.nilable(T.any(Integer, Symbol)), content_type: T.nilable(String), disposition: T.nilable(Symbol), filename: T.nilable(String)).returns(T.untyped) }",
+              "def send_data(data, status: nil, content_type: nil, disposition: nil, filename: nil); end"],
   # find_signed(token, purpose:, secret:, check_expiry:): the integer id inside a Rails 8 signed ID, or nil.
   find_signed: ["sig { params(token: String, purpose: String, secret: Symbol, check_expiry: T::Boolean).returns(T.nilable(Integer)) }",
                 "def find_signed(token, purpose:, secret:, check_expiry: false); end"],
@@ -267,6 +271,11 @@ BODY_SURFACE = {
   # If-None-Match lists it is answered 304 with no body.
   etag: ["sig { params(value: String).returns(T.untyped) }",
          "def etag(value); end"],
+  # fresh_when / stale?: RFC 9110 conditional GET freshness helpers.
+  fresh_when: ["sig { params(etag: T.nilable(String), last_modified: T.nilable(Integer)).returns(T.untyped) }",
+               "def fresh_when(etag: nil, last_modified: nil); end"],
+  stale?: ["sig { params(etag: T.nilable(String), last_modified: T.nilable(Integer)).returns(T::Boolean) }",
+           "def stale?(etag: nil, last_modified: nil); end"],
   # `transaction do ... end` runs query/execute calls on one connection, commits on success and rolls
   # back on a database error (docs/database.md); its value is the block's final expression.
   transaction: ["sig { params(blk: T.untyped).returns(T.untyped) }",
@@ -286,16 +295,20 @@ BODY_SURFACE = {
   # Sessions (docs/sessions.md). cookie(:name) is the signed cookie's value, or nil when it is absent or does not
   # verify; `signed: false` reads a plain one and `format:` picks the signature's format. set_cookie and
   # delete_cookie are statements of a route body, like headers.
-  cookie: ["sig { params(name: Symbol, signed: T.nilable(T::Boolean), format: T.nilable(Symbol)).returns(T.nilable(String)) }",
-           "def cookie(name, signed: nil, format: nil); end"],
+  cookie: ["sig { params(name: Symbol, signed: T.nilable(T::Boolean), format: T.nilable(Symbol), encrypted: T.nilable(T::Boolean)).returns(T.nilable(String)) }",
+           "def cookie(name, signed: nil, format: nil, encrypted: nil); end"],
   set_cookie: ["sig { params(name: Symbol, value: String, http_only: T.nilable(T::Boolean), same_site: T.nilable(Symbol), " \
                "secure: T.nilable(T::Boolean), permanent: T.nilable(T::Boolean), max_age: T.nilable(Integer), " \
-               "signed: T.nilable(T::Boolean), format: T.nilable(Symbol)).returns(T.untyped) }",
-               "def set_cookie(name, value, http_only: nil, same_site: nil, secure: nil, permanent: nil, max_age: nil, signed: nil, format: nil); end"],
+               "signed: T.nilable(T::Boolean), format: T.nilable(Symbol), encrypted: T.nilable(T::Boolean)).returns(T.untyped) }",
+               "def set_cookie(name, value, http_only: nil, same_site: nil, secure: nil, permanent: nil, max_age: nil, signed: nil, format: nil, encrypted: nil); end"],
   delete_cookie: ["sig { params(name: Symbol).returns(T.untyped) }",
                   "def delete_cookie(name); end"],
   random_token: ["sig { returns(String) }",
                  "def random_token; end"],
+  utc_now: ["sig { returns(String) }",
+            "def utc_now; end"],
+  utc_ago: ["sig { params(seconds: Integer).returns(String) }",
+            "def utc_ago(seconds); end"],
   request_ip: ["sig { returns(String) }",
                "def request_ip; end"],
   request_base_url: ["sig { returns(String) }",
@@ -351,7 +364,15 @@ BODY_SURFACE = {
               "def flash_now(alert: nil, notice: nil); end"],
   # t("bots.index.title", name: value): Rails' translation lookup (config/locales/*.yml, read at compile time); a String.
   t: ["sig { params(key: String, args: T.untyped).returns(String) }",
-      "def t(key, **args); end"]
+      "def t(key, **args); end"],
+  # Durable background job enqueue helpers (RR5 Solid Batteries).
+  perform_later: ["sig { params(job: Symbol, args: T.untyped).returns(Integer) }",
+                  "def perform_later(job, **args); end"],
+  perform_later_in: ["sig { params(job: Symbol, delay_secs: Integer, args: T.untyped).returns(Integer) }",
+                     "def perform_later_in(job, delay_secs, **args); end"],
+  # Inside a mailer `email` block: constructs the message payload.
+  mail: ["sig { params(to: String, subject: String, text: T.nilable(String), html: T.nilable(String), from: T.nilable(String)).returns(T.untyped) }",
+         "def mail(to:, subject:, text: nil, html: nil, from: nil); end"]
 }.freeze
 
 by_ctx = Hash.new { |h, k| h[k] = [] }

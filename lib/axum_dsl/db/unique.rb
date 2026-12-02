@@ -8,7 +8,7 @@ module AxumDsl
     # the service declares none, or the statement's table is not in them, every INSERT and UPDATE is assumed to
     # (the conservative answer: a rescue written for it is dead code at worst).
     module Unique
-      INSERT = /\A\s*(?:INSERT|REPLACE)\b(?:\s+OR\s+(\w+))?\s+INTO\s+["`\[]?(\w+)["`\]]?\s*(?:\(([^)]*)\))?/im
+      INSERT = /\A\s*(?:INSERT|REPLACE)\b(?:\s+(?:OR\s+)?(IGNORE|REPLACE|ABORT|FAIL|ROLLBACK))?\s+INTO\s+["`\[]?(\w+)["`\]]?\s*(?:\(([^)]*)\))?/im
       UPDATE = /\A\s*UPDATE\b(?:\s+OR\s+\w+)?\s+["`\[]?(\w+)["`\]]?\s+SET\s+(.*?)(?:\bWHERE\b|\bRETURNING\b|\z)/im
       INDEX = /CREATE\s+UNIQUE\s+INDEX\b[^(]*?\bON\s+["`\[]?(\w+)["`\]]?\s*\(([^)]*)\)/im
       TABLE = /CREATE\s+TABLE\b(?:\s+IF\s+NOT\s+EXISTS)?\s+["`\[]?(\w+)["`\]]?\s*\(/im
@@ -23,7 +23,7 @@ module AxumDsl
 
       def statement?(sql, schema)
         if (m = sql.match(INSERT))
-          return false if %w[IGNORE REPLACE].include?(m[1].to_s.upcase) || sql.match?(/\bON\s+CONFLICT\b/i) || sql.lstrip.match?(/\AREPLACE\b/i)
+          return false if %w[IGNORE REPLACE].include?(m[1].to_s.upcase) || sql.match?(/\bON\s+CONFLICT\b/i) || sql.match?(/\bON\s+DUPLICATE\s+KEY\b/i) || sql.lstrip.match?(/\AREPLACE\b/i)
 
           known = schema&.fetch(m[2].downcase, nil)
           return true if known.nil?
@@ -56,15 +56,15 @@ module AxumDsl
           entry = found[table]
           body_of(sql, match.end(0)).each do |part|
             words = names(part)
-            if words.first == "unique" || (words.first == "primary" && words[1] == "key")
+            if words.first == "unique" || (words.first == "primary" && words[1] == "key") || (words.first == "constraint" && words.include?("unique"))
               cols = part[/\((.*)\)/m, 1]
               entry[:columns].concat(names(cols))
               entry[:any] = true unless words.first == "primary" && names(cols).size == 1
-            elsif words.first == "constraint" || words.first == "foreign" || words.first == "check"
+            elsif words.first == "constraint" || words.first == "foreign" || words.first == "check" || words.first == "key" || words.first == "index"
               next
             elsif words.include?("unique") || (words.include?("primary") && words.include?("key"))
               entry[:columns] << words.first
-              entry[:any] = true unless words.include?("primary") && part.match?(/\bINTEGER\b/i)
+              entry[:any] = true unless words.include?("primary") && part.match?(/\b(?:INTEGER|AUTO_INCREMENT)\b/i)
             end
           end
         end

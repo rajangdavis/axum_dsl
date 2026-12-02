@@ -33,10 +33,14 @@ module AxumDsl
     # The crate the tree rooted at `root` emits, { relative path => text }. `overlay` ({ path => text }, each
     # path absolute or relative to the root file's folder) replaces those files; every other file is read from
     # disk. Writes nothing.
-    def compile(root, overlay = {})
+    def compile(root, overlay = {}, workspace = false)
       base = File.dirname(File.expand_path(root))
       table = overlay.to_h { |path, text| [File.expand_path(path, base), text] }
-      Lsp::Sources.with_all(table) { Emit.files(AxumDsl.read(root), root) }
+      Lsp::Sources.with_all(table) do
+        ir = AxumDsl.read(root)
+        ir["workspace"] = true if workspace
+        Emit.files(ir, root)
+      end
     end
 
     # The files of a crate emitted into `dir` earlier: those its manifest lists, or every file there.
@@ -49,7 +53,7 @@ module AxumDsl
     end
 
     # The command. Returns the exit status: 0 identical, 1 different, 2 a compile or usage error.
-    def run(root, against:, overlay:, summary: false, raw: false, stdin: $stdin, out: $stdout, err: $stderr)
+    def run(root, against:, overlay:, summary: false, raw: false, workspace: false, stdin: $stdin, out: $stdout, err: $stderr)
       side = "before"
       if against
         unless File.directory?(against)
@@ -58,16 +62,16 @@ module AxumDsl
         end
         before = read_dir(against)
         side = "after"
-        after = compile(root)
+        after = compile(root, {}, workspace)
       else
         table = JSON.parse(overlay == "-" ? stdin.read : File.read(overlay))
         unless table.is_a?(Hash) && table.all? { |k, v| k.is_a?(String) && v.is_a?(String) }
           err.puts "axum_dsl: --overlay must be a JSON object of path => full text"
           return 2
         end
-        before = compile(root)
+        before = compile(root, {}, workspace)
         side = "after"
-        after = compile(root, table)
+        after = compile(root, table, workspace)
       end
       why = []
       moved = reorder_only(before, after, mask: !raw, why: why)
@@ -110,15 +114,16 @@ module AxumDsl
     # made the reorder-only reading fail.
     def reorder_only(before, after, mask: true, why: [])
       names = (before.keys | after.keys) - [CargoBuild::MAP, Manifest::NAME]
+      maps = [load_map(before), load_map(after)]
       moved = 0
       names.each do |name|
         a = before[name]
         b = after[name]
         return refuse(why, "#{name} is only in the #{a ? "before" : "after"} crate") unless a && b
 
-        if name == MAIN
-          ua, ra = cut_units(before, mask)
-          ub, rb = cut_units(after, mask)
+        if mapped_file?(name, maps)
+          ua, ra = cut_units(before, mask, name)
+          ub, rb = cut_units(after, mask, name)
           ua = ua.map { |what, text| [what, unordered_skips(text)] }
           ub = ub.map { |what, text| [what, unordered_skips(text)] }
           unless ua.sort == ub.sort
@@ -127,16 +132,16 @@ module AxumDsl
             na = ua - ub
             nb = ub - ua
             same = na.find { |w, _| nb.any? { |v, _| v == w } }
-            why << "#{MAIN} units differ; only before: #{only_a.inspect}; only after: #{only_b.inspect}"
+            why << "#{name} units differ; only before: #{only_a.inspect}; only after: #{only_b.inspect}"
             why << "#{same[0]}: #{first_difference(same[1].lines, nb.find { |v, _| v == same[0] }[1].lines)}" if same
             return nil
           end
           ra, da = unordered_defaults(unordered_routes(ra))
           rb, db = unordered_defaults(unordered_routes(rb))
           unless ra == rb && da.sort == db.sort
-            return refuse(why, "#{MAIN} text outside the units differs; #{first_difference(ra, rb)}") unless ra == rb
+            return refuse(why, "#{name} text outside the units differs; #{first_difference(ra, rb)}") unless ra == rb
 
-            return refuse(why, "#{MAIN} serde default fns differ: #{(da - db).size} only before, #{(db - da).size} only after")
+            return refuse(why, "#{name} serde default fns differ: #{(da - db).size} only before, #{(db - da).size} only after")
           end
 
           moved += ua.each_index.count { |i| ua[i] != ub[i] }
@@ -161,13 +166,13 @@ module AxumDsl
       "first differing line #{i}: before #{cut.call(a[i])} / after #{cut.call(b[i])}"
     end
 
-    # [[[what, masked text]] of the map units in order, [masked lines] outside every unit] for src/main.rs.
-    def cut_units(files, mask)
-      lines = text_of(files[MAIN].to_s).lines.map { |l| mask ? masked(l) : l }
+    # [[[what, masked text]] of the map units in order, [masked lines] outside every unit] for a mapped file.
+    def cut_units(files, mask, name = MAIN)
+      lines = text_of(files[name].to_s).lines.map { |l| mask ? masked(l) : l }
       units = []
       rest = []
       cursor = 0
-      load_map(files).sort_by { |r| r["from"] }.each do |r|
+      load_map(files).select { |r| (r["file"] || MAIN) == name }.sort_by { |r| r["from"] }.each do |r|
         from = r["from"] - 1
         to = r["to"] - 1
         next if from < cursor || to >= lines.size
@@ -262,8 +267,14 @@ module AxumDsl
       []
     end
 
-    # The map entry whose generated lines contain `line` of src/main.rs.
-    def unit_at(ranges, line) = ranges.find { |r| r["from"] <= line && line <= r["to"] }
+    def mapped_file?(name, maps)
+      name == MAIN || maps.any? { |rs| rs.any? { |r| (r["file"] || MAIN) == name } }
+    end
+
+    # The map entry whose generated lines contain `line` of `file`.
+    def unit_at(ranges, line, file = MAIN)
+      ranges.find { |r| (r["file"] || MAIN) == file && r["from"] <= line && line <= r["to"] }
+    end
 
     def unit_key(range) = [range["what"], range["dsl_file"]]
 
@@ -430,7 +441,7 @@ module AxumDsl
       rows.each_with_index do |(tag, _text, line), i|
         next if tag == :eq
 
-        range = name == MAIN ? unit_at(maps[tag == :del ? 0 : 1], line) : nil
+        range = mapped_file?(name, maps) ? unit_at(maps[tag == :del ? 0 : 1], line, name) : nil
         if range
           units[unit_key(range)] ||= [tag == :del ? :before : :after, range]
         else
@@ -505,9 +516,9 @@ module AxumDsl
       ranges.flat_map do |lo, hi|
         slice = rows[lo..hi]
         labels = slice.filter_map do |tag, _, line|
-          next if tag == :eq || name != MAIN
+          next if tag == :eq || !mapped_file?(name, maps)
 
-          unit_at(maps[tag == :del ? 0 : 1], line)&.fetch("what")
+          unit_at(maps[tag == :del ? 0 : 1], line, name)&.fetch("what")
         end.uniq
         head = "@@ -#{a_at[lo] + 1},#{slice.count { |r| r[0] != :ins }} +#{b_at[lo] + 1},#{slice.count { |r| r[0] != :del }} @@"
         [labels.empty? ? head : "#{head} #{labels.join(', ')}"] +

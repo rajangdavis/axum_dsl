@@ -7,5 +7,7 @@
 
 .DS_Store
 
+.ruby-lsp/
+
 # Built gems
 *.gem

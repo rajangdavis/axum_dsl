@@ -55,10 +55,11 @@ module AxumDsl
 
       m = msg["message"]
       span = Array(m["spans"]).find { |s| s["is_primary"] }
-      hit = span && span["file_name"] == "src/main.rs" && locate(map, span["line_start"])
+      file = span && span["file_name"]
+      hit = file && locate(map, span["line_start"], file)
       if hit
         io.puts "#{hit['dsl_file'] || map['source']}:#{hit['dsl_line']}: #{m['level']}: #{m['message']} " \
-                "(in #{hit['what']}; generated src/main.rs:#{span['line_start']})#{move_hint(m)}"
+                "(in #{hit['what']}; generated #{file}:#{span['line_start']})#{move_hint(m)}"
       end
       io.puts m["rendered"] if m["rendered"]
     rescue JSON::ParserError
@@ -74,6 +75,8 @@ module AxumDsl
       "; a value is moved on one path and read on another: make both branches yield the same non-nil value, or clone it before the move"
     end
 
-    def locate(map, line) = map["ranges"].find { |r| r["from"] <= line && line <= r["to"] }
+    def locate(map, line, file = "src/main.rs")
+      map["ranges"].find { |r| (r["file"] || "src/main.rs") == file && r["from"] <= line && line <= r["to"] }
+    end
   end
 end

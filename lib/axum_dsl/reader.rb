@@ -69,8 +69,8 @@ module AxumDsl
               "crates" => [], "items" => [], "item_lines" => [], "externs" => {}, "modules" => [],
               "files" => [], "subprocs" => [], "binding_fns" => [], "opaque_types" => [],
               "statics" => [], "serve_files" => [], "assets" => [], "layers" => [], "views" => nil, "layout" => nil,
-              "database" => nil, "migrations" => nil, "records" => [], "tables" => [], "models" => [], "exprs" => [], "queries" => [],
-              "cookies" => nil, "currents" => [], "builtins" => [], "sanitizers" => [], "cable" => nil }
+              "database" => nil, "migrations" => nil, "schema" => nil, "schema_sql" => nil, "records" => [], "tables" => [], "models" => [], "exprs" => [], "queries" => [],
+              "cookies" => nil, "currents" => [], "builtins" => [], "sanitizers" => [], "cable" => nil, "jobs" => [], "mailers" => [] }
       # AXUM_DSL_PROFILE=1 builds the file as if it said `set :profile, true`, so one source builds with and without spans
       # and no line of it moves (docs/cli.md "Profiling").
       if ENV["AXUM_DSL_PROFILE"] == "1"
@@ -83,6 +83,8 @@ module AxumDsl
       current_nodes = []
       route_nodes = []
       cable_nodes = []
+      job_nodes = []
+      mailer_nodes = []
       law_nodes = []
       filters = []
       deferred_includes = []
@@ -121,6 +123,7 @@ module AxumDsl
         when :layout_locals then layout_locals_decl(n, b)
         when :database then add_database(n, p, k, srv)
         when :migrations then add_migrations(n, p, srv)
+        when :schema then add_schema(n, p, srv)
         when :record then add_record(n, p, b, srv)
         when :table then add_table(n, p, b, srv)
         when :query, :execute then add_query(n, p, k, srv, b)
@@ -132,6 +135,8 @@ module AxumDsl
         when :static then add_static(n, p[0], k[:dir], k, srv)
         when :serve_file then add_serve_file(n, p[0], k[:from], k, srv)
         when :cable then cable_nodes << [n, p, k, b]
+        when :job then job_nodes << [n, p, k, b]
+        when :mailer then mailer_nodes << [n, p, k, b]
         when :openapi then add_openapi(n, p[0], k, srv)
         when :use_layer then add_layer(n, p, k, srv)
         when :use_bindings then add_bindings(n, p, srv)
@@ -208,6 +213,7 @@ module AxumDsl
       check_cookies(srv)
       check_models(srv)
       add_finder_statements(srv)
+      @has_jobs_or_mailers = !job_nodes.empty? || !mailer_nodes.empty?
       check_database(srv)
       check_attached(srv)
       check_relation_queries(srv)
@@ -216,6 +222,7 @@ module AxumDsl
       @helper_names = helper_nodes.map { |_n, p, _k, _b| p[0].to_s } # a record method may not call one
       check_queries(srv)
       check_secure_lookups(srv)
+      register_jobs_and_mailers(job_nodes, mailer_nodes, srv)
       @helper_async = resolve_helper_async(helper_nodes, srv)
       @helper_blocks = helper_nodes.to_h { |_n, p, _k, b| [p[0].to_s, b] } # a cached route is refused when a helper it calls is not repeatable
       helper_nodes.each { |n, p, k, b| helper_decl(n, p, k, b, srv) }
@@ -236,14 +243,17 @@ module AxumDsl
       end
       announce_rescue(srv)
       cable_nodes.each { |n, p, k, b| add_cable(n, p, k, b, srv) } # after the routes, the currents and the queries it names
+      lower_jobs_and_mailers(job_nodes, mailer_nodes, srv)
       srv["laws"] = []
       # Laws compile last, so the checked arithmetic and to_i runtime only they add is known: the release build has no
       # caller for it.
       runtime_before = [(@flags["checked"] || {}).keys, (@flags["helpers"] || {}).keys]
       outside_before = (@flags["queries_outside"] || {}).keys
+      bindings_before = (@flags["used_bindings"] || {}).keys
       law_nodes.each { |n, p, k, b| law_decl(n, p, k, b, srv) } # after every helper: a law calls helpers by name
       srv["law_only_runtime"] = ((@flags["checked"] || {}).keys - runtime_before[0]) + ((@flags["helpers"] || {}).keys - runtime_before[1])
       srv["law_only_queries"] = (@flags["queries_outside"] || {}).keys - outside_before # statements whose pooled wrapper only laws call
+      @law_only_bindings = (@flags["used_bindings"] || {}).keys - bindings_before
       check_broadcast_sites(srv)
       check_private_cache_except(srv) # statics and routes are both complete now
       check_rack_defaults(srv)
@@ -251,7 +261,7 @@ module AxumDsl
       check_rate_limit(srv)
       check_filter_skips(srv)
       # The response cache finds its routes by the same run-time path match a `skip:` uses.
-      srv["filter_skips"] = true if srv["routes"].any? { |r| r["skip"].to_a.any? || r["cache"] } || srv["statics"].any? { |s| s["skip"].to_a.any? } || srv["serve_files"].any? { |f| f["skip"].to_a.any? } || (srv["cable"] && srv["before"].any? { |f| f["name"] })
+      srv["filter_skips"] = true if srv["routes"].any? { |r| r["skip"].to_a.any? || r["cache"] } || srv["statics"].any? { |s| s["skip"].to_a.any? } || srv["serve_files"].any? { |f| f["skip"].to_a.any? } || ((srv["cable"] || !srv["mailers"].empty?) && srv["before"].any? { |f| f["name"] })
       check_errors_routes(srv)
       check_openapi(srv)
       lower_bindings(srv)
@@ -298,6 +308,8 @@ module AxumDsl
     def canonical_order(srv)
       srv["queries"].sort_by! { |q| q["name"].to_s }
       srv["routes"].sort_by! { |r| [r["path"].to_s, r["method"].to_s] }
+      srv["jobs"].sort_by! { |j| j["name"].to_s }
+      srv["mailers"].sort_by! { |m| m["name"].to_s }
     end
 
     # use_dsl "dsl/x.axum.rb": the declarations of a fragment, a file whose one top-level call is
@@ -363,14 +375,16 @@ module AxumDsl
     CONFINED = %i[include before_action use_layer].freeze
     APPLICATION_CONTROLLER_CALLS = %i[include before_action use_layer not_found error].freeze
     AUTOLOAD_ROLES = %i[models controllers].freeze
+    EXTRA_AUTOLOAD_DIRS = %w[app/jobs app/mailers].freeze
     AUTOLOAD_FILES = %i[routes schema].freeze
 
-    # True when a tree loads this file itself: any DSL file under app/models or app/controllers, config/routes.rbst, db/schema.rbst (those two by their exact names).
+    # True when a tree loads this file itself: any DSL file under app/models, app/controllers, app/jobs, app/mailers, config/routes.rbst, db/schema.rbst.
     def autoloaded?(real)
       return false unless R2rCore::Layout.tree_root?(LAYOUT, @path)
 
       rel = real.delete_prefix(app_root + File::SEPARATOR)
       return true if AUTOLOAD_FILES.any? { |role| rel == LAYOUT.folders[role] } # only the plain names: autoload does not load a routes.axum.rb twin
+      return true if EXTRA_AUTOLOAD_DIRS.any? { |dir| rel.start_with?("#{dir}/") && R2rCore::Layout.suffix(LAYOUT, rel) }
 
       AUTOLOAD_ROLES.any? { |role| rel.start_with?("#{LAYOUT.folders[role]}/") && R2rCore::Layout.suffix(LAYOUT, rel) }
     end
@@ -381,11 +395,25 @@ module AxumDsl
       return unless R2rCore::Layout.tree_root?(LAYOUT, @path)
 
       root = app_root
+      rbst_path = File.join(root, LAYOUT.folders[:schema])
+      rb_path = File.join(root, "db/schema.rb")
+      if File.file?(rbst_path) && File.file?(rb_path)
+        bad(@program, "found both db/schema.rb and db/schema.rbst; keep one schema file")
+      end
+      if File.file?(rbst_path) && srv["schema"]
+        bad(@schema_node || @program, "cannot use both `schema` and db/schema.rbst; keep one schema file")
+      end
       files = AUTOLOAD_ROLES.flat_map do |role|
         dir = File.join(root, LAYOUT.folders[role])
         first = File.join(dir, "application_controller")
         Dir.glob(File.join(dir, "**", "*")).select { |f| File.file?(f) && R2rCore::Layout.suffix(LAYOUT, f) }
            .sort_by { |f| [R2rCore::Layout.strip_suffix(LAYOUT, f) == first ? 0 : 1, f] }
+      end
+      EXTRA_AUTOLOAD_DIRS.each do |rel_dir|
+        dir = File.join(root, rel_dir)
+        next unless File.directory?(dir)
+
+        files.concat(Dir.glob(File.join(dir, "**", "*")).select { |f| File.file?(f) && R2rCore::Layout.suffix(LAYOUT, f) }.sort)
       end
       AUTOLOAD_FILES.each do |role|
         f = File.join(root, LAYOUT.folders[role])
@@ -393,6 +421,9 @@ module AxumDsl
       end
       files = @autoload_order.call(files) if @autoload_order
       files.each { |f| splice(@program, f.delete_prefix(root + File::SEPARATOR), srv, autoload: true, &declare) }
+      if File.file?(rb_path) && srv["schema"].nil?
+        load_schema_rb(@program, "db/schema.rb", rb_path, srv, base: root, autoload: true)
+      end
     end
 
     # `application_controller do ... end`, the one top-level call of app/controllers/application_controller.rbst in a tree: the
@@ -421,7 +452,7 @@ module AxumDsl
 
     # The calls a file use_dsl includes may hold: `fragment` (anything a file holds: concerns, settings),
     # `model` (records, SQL, model methods), `concern` (the exprs several models share) and `controller` (routes and their filters).
-    FILE_KINDS = %i[fragment model concern controller application_controller].freeze
+    FILE_KINDS = %i[fragment model concern controller application_controller job mailer].freeze
 
     # The name of a `model do` or `controller do` that does not write one: the path of its file under `models/` or
     # `controllers/` (the folder beside the file being built), camelized as Rails does, `::` between folders. A
@@ -1124,20 +1155,42 @@ module AxumDsl
       bad(node, "#{what} injects Rust, which `set :rust, :none` (line #{@rust_none_node.location.start_line}) refuses; " \
                 "write it in the DSL, or take the setting out")
     end
-    # database :sqlite, path: "notes.sqlite3", env: "DATABASE_PATH": the one database the file's `query` and
-    # `execute` declarations run against (docs/database.md). The first argument is the adapter, and the backend
-    # that emits for it is in Db::ADAPTERS; only :sqlite is built. `env:` names a variable that replaces `path:`
+    # database :sqlite, path: "notes.sqlite3", env: "DATABASE_PATH"
+    # database :mysql, url: "mysql://...", env: "DATABASE_URL", pool: 32
+    # The one database the file's `query` and `execute` declarations run against (docs/database.md). The first
+    # argument is the adapter (Db::ADAPTERS). `env:` names an environment variable that replaces `path:`/`url:`
     # when it is set and not empty as the server starts.
     def add_database(node, pos, kw, srv)
       adapter = pos[0]
-      bad(node, "`:#{adapter}` is not an adapter yet; `:sqlite` is the only one") unless Db::ADAPTERS.key?(adapter)
+      unless Db::ADAPTERS.key?(adapter)
+        supported = Db::ADAPTERS.keys.map { |k| "`:#{k}`" }.join(", ")
+        bad(node, "`:#{adapter}` is not an adapter yet; supported adapters: #{supported}")
+      end
       bad(node, "duplicate `database`#{first_at(node, @database_node)}; a service has one database") if srv["database"]
-      bad(node, "`path:` must not be empty") if kw[:path].strip.empty?
       if kw[:env] && !kw[:env].match?(/\A[A-Z][A-Z0-9_]*\z/)
         bad(node, "`env:` is an environment variable name in capitals, such as \"DATABASE_PATH\", got #{kw[:env].inspect}")
       end
-      srv["database"] = { "adapter" => adapter, "path" => kw[:path], "env" => kw[:env], **located(node) }.compact
+      case adapter
+      when "sqlite"
+        bad(node, "`url:` is for `:mysql`, not `:sqlite`; use `path:`") if kw.key?(:url)
+        bad(node, "`pool:` is for `:mysql`, not `:sqlite`") if kw.key?(:pool)
+        bad(node, "`database :sqlite` requires `path:`") unless kw.key?(:path)
+        bad(node, "`path:` must not be empty") if kw[:path].strip.empty?
+        srv["database"] = { "adapter" => adapter, "path" => kw[:path], "env" => kw[:env], **located(node) }.compact
+      when "mysql"
+        bad(node, "`path:` is for `:sqlite`, not `:mysql`; use `url:` or `env:`") if kw.key?(:path)
+        bad(node, "`database :mysql` requires `url:` or `env:`") unless kw.key?(:url) || kw.key?(:env)
+        if kw.key?(:url)
+          bad(node, "`url:` must not be empty") if kw[:url].strip.empty?
+          bad(node, "`url:` must start with `mysql://`, got #{kw[:url].inspect}") unless kw[:url].start_with?("mysql://")
+        end
+        if kw.key?(:pool) && kw[:pool] < 1
+          bad(node, "`pool:` must be a positive integer (>= 1), got #{kw[:pool]}")
+        end
+        srv["database"] = { "adapter" => adapter, "url" => kw[:url], "env" => kw[:env], "pool" => kw[:pool] || 32, **located(node) }.compact
+      end
       @flags["database"] = true # a body may open a `transaction` block
+      @flags["database_adapter"] = adapter
       @database_node = node
     end
 
@@ -1174,6 +1227,57 @@ module AxumDsl
       srv["migrations"] = { "path" => rel, "files" => files, **located(node) }
       @flags["migration_sql"] = files.map { |f| f["sql"] }.join("\n") # what Db::Unique reads to tell which writes can hit a UNIQUE index
       @migrations_node = node
+    end
+
+    # schema "db/schema.rb": statically parses a Rails db/schema.rb file via Prism (no Ruby evaluation) to populate
+    # the table schema registry (srv["tables"]) and generate idempotent startup DDL for the configured adapter.
+    def add_schema(node, pos, srv)
+      rel = pos[0]
+      bad(node, "duplicate `schema`#{first_at(node, @schema_node)}; a service has one schema file") if srv["schema"]
+      if rel.start_with?("/") || rel.include?("\0") || rel.split("/").include?("..") || !rel.end_with?(".rb")
+        bad(node, "schema file must be a relative .rb path inside the DSL file's folder, without .., got #{rel.inspect}")
+      end
+      base = dir_of(node)
+      full = File.expand_path(rel, base)
+      if File.file?(full)
+        real = File.realpath(full)
+        bad(node, "schema file must stay inside #{base}") unless real.start_with?(base + File::SEPARATOR)
+      elsif Lsp::Sources[full]
+        real = full
+      else
+        bad(node, "schema file not found: #{rel} (looked in #{base})")
+      end
+      load_schema_rb(node, rel, real, srv, base: base)
+    end
+
+    def load_schema_rb(node, rel, full, srv, base:, autoload: false)
+      if File.file?(full)
+        real = File.realpath(full)
+        bad(node, "schema file must stay inside #{base}") unless real.start_with?(base + File::SEPARATOR)
+      else
+        real = full
+      end
+      source = Lsp::Sources[real] || File.read(real, encoding: "UTF-8")
+      bad(node, "schema file #{rel} is not valid UTF-8") unless source.valid_encoding?
+      parsed =
+        begin
+          Db::SchemaRb.parse(source, path: rel)
+        rescue AxumDsl::CompileError => e
+          bad(node, e.message)
+        end
+      srv["inputs"] << real unless srv["inputs"].include?(real)
+      Db::SchemaRb.to_tables_ir(parsed).each do |t|
+        earlier = srv["tables"].find { |et| et["name"] == t["name"] }
+        bad(node, "duplicate table `#{t['name']}`#{first_at(node, earlier && @table_nodes && @table_nodes[t['name']])}") if earlier
+        t["columns"].each do |c|
+          @graph&.declare("column:#{t['name']}.#{c['name']}", at: "#{real}:#{c['line']}", type: c["type"].to_s)
+        end
+        srv["tables"] << t
+        (@table_nodes ||= {})[t["name"]] = node
+      end
+      @schema_ir = parsed
+      @schema_node = autoload ? nil : node
+      srv["schema"] = { "path" => rel, "version" => parsed["version"], **located(node) }
     end
 
     # record :Note do field :id, :i64 ... end: the row a query returns. Its fields are columns, so each has a
@@ -1269,10 +1373,14 @@ module AxumDsl
     def query_returns(node, bare: false)
       if node.is_a?(Prism::CallNode) && node.receiver.nil? && node.name == :list
         args = node.arguments&.arguments || []
-        unless args.size == 1 && node.block.nil? && args[0].is_a?(Prism::SymbolNode) && args[0].unescaped.match?(CAMEL)
-          bad(node, "`list(...)` here takes the name of a record, such as list(:Note)")
+        if args.size == 1 && node.block.nil? && args[0].is_a?(Prism::SymbolNode)
+          text = args[0].unescaped
+          return { "shape" => "list", "record" => text } if text.match?(CAMEL)
+          base = text.delete_suffix("?")
+          nilable = text.end_with?("?")
+          return { "shape" => "scalar_list", "type" => base, "nilable" => nilable } if Db::SCALARS.include?(base)
         end
-        return { "shape" => "list", "record" => args[0].unescaped }
+        bad(node, "`list(...)` here takes the name of a record, such as list(:Note), or a scalar type, such as list(:i64)")
       end
       unless node.is_a?(Prism::SymbolNode)
         bad(node, "`returns:` is list(:Record), :Record? or a scalar type (#{Db::SCALARS.map { |t| ":#{t}" }.join(', ')}, with ? for nil-able), got #{nodename(node)}")
@@ -1316,13 +1424,27 @@ module AxumDsl
     # Once every declaration is read: a statement, a record or a migrations folder needs the `database` they
     # run against, and a `database` that nothing queries is refused like any unused declaration.
     def check_database(srv)
-      user = [*@query_nodes&.values, *@record_nodes&.values, @migrations_node].compact.first
+      user = [*@query_nodes&.values, *@record_nodes&.values, @migrations_node, @schema_node].compact.first
       if srv["database"].nil?
         return unless user
 
         bad(user, "`#{user.name}` needs a database; add `database :sqlite, path: \"app.sqlite3\"` (see docs/database.md)")
       end
-      bad(@database_node, "the database is declared but no `query` or `execute` runs against it; add one, or remove `database`") if srv["queries"].empty?
+      bad(@database_node, "the database is declared but no `query` or `execute` runs against it; add one, or remove `database`") if srv["queries"].empty? && !@has_jobs_or_mailers
+      if srv["database"]["adapter"] != "sqlite" && ResponseCache.used?(srv)
+        bad(@database_node, "`cache: :private` uses SQLite DB-generation tracking and is currently SQLite-only (not supported on `:#{srv['database']['adapter']}`)")
+      end
+      return unless @schema_ir
+
+      ddl =
+        begin
+          Db::SchemaRb.to_ddl(@schema_ir, dialect: srv["database"]["adapter"])
+        rescue AxumDsl::CompileError, ArgumentError => e
+          bad(@schema_node || @database_node, e.message)
+        end
+      srv["schema_sql"] = ddl
+      srv["schema"]["sql"] = ddl
+      @flags["migration_sql"] = [ddl, @flags["migration_sql"]].compact.reject(&:empty?).join("\n")
     end
 
     # A record's list fields (`field :boosts, list(:Boost), from: :boosts_of`): the sub-query runs once per row of
@@ -1394,6 +1516,16 @@ module AxumDsl
     # What a query returns, resolved against the records (a record may be declared after the query that returns
     # it): the IR then carries the shape, the record's field names the server checks the columns against at
     # startup, and the type a body sees the call as.
+    def scalar_list_rtype(type, nilable)
+      return "list<opt:#{type}>" if nilable
+      case type
+      when "i64" then "i64s"
+      when "string", "time" then "strs"
+      when "f64" then "f64s"
+      else "list<#{type}>"
+      end
+    end
+
     def check_queries(srv)
       srv["records"].each do |r|
         next unless srv["params"].any? { |p| p["name"] == r["name"] }
@@ -1412,6 +1544,9 @@ module AxumDsl
             undeclared(node, "query `#{q['name']}` returns record `#{ret['record']}`, which is not declared", ret["record"], names)
           q.merge!("shape" => ret["shape"], "record" => rec["name"], "fields" => rec["fields"].reject { |f| f["from"] }.map { |f| f["name"] })
           q["rtype"] = ret["shape"] == "list" ? "list<struct:#{rec['name']}>" : "opt<struct:#{rec['name']}>"
+        elsif ret["shape"] == "scalar_list"
+          q.merge!("shape" => "scalar_list", "type" => ret["type"], "nilable" => ret["nilable"] ? true : false)
+          q["rtype"] = scalar_list_rtype(ret["type"], ret["nilable"])
         else
           q.merge!("shape" => "scalar", "type" => ret["type"], "nilable" => ret["nilable"])
           q["rtype"] = ret["nilable"] ? Body::OPT_OF.fetch(ret["type"].to_sym).to_s : ret["type"]
@@ -1436,8 +1571,10 @@ module AxumDsl
         Notify.add(@path, @binding_nodes[name], "N-BINDING",
                    "bindings/#{name}.rb (sha256 #{AxumDsl.short_digest(file.source)}): #{fns.size} function(s) used, #{backed} backed by Rust" \
                    "#{" (#{crates.join(', ')})" unless crates.empty?}, #{fns.size - backed} compiled from Ruby")
+        (srv["binding_rust_items"] ||= []).concat(file.rust_items) unless file.rust_items.empty?
         fns.each do |fn|
           ir = file.descriptor(fn)
+          ir["law_only"] = true if @law_only_bindings&.include?("#{file.module_name}.#{fn.name}")
           unless fn.rust
             shown = File.join("bindings", File.basename(file.path)) # bindings/words.rb, like other messages
             ir["body"] = R2rCore::Verbs.lower(lower_ctx(srv, shown), { slot: :binding, mode: :def, blk: fn, input: { "fields" => [] } })
@@ -1755,6 +1892,127 @@ module AxumDsl
       bad(site, "this broadcasts to Action Cable subscribers, and the file declares no `cable`; add `cable \"/cable\", authenticate_with: :user do ... end`")
     end
 
+    # Registers declared `job` and `mailer` signatures before routes/filters/jobs are lowered,
+    # so bodies can call `Job.perform_later`, `perform_later`, and `Mailer.email(...).deliver_now/later`.
+    def register_jobs_and_mailers(job_nodes, mailer_nodes, _srv)
+      @job_nodes = {}
+      @mailer_nodes = {}
+      @mailer_emails = {}
+      jobs_table = (@flags["jobs"] ||= {})
+      mailers_table = (@flags["mailers"] ||= {})
+
+      job_nodes.each do |node, pos, kw, _blk|
+        name = pos[0].to_s
+        bad(node, "duplicate job `#{name}`#{first_at(node, @job_nodes[name])}") if @job_nodes.key?(name)
+        queue = (kw[:queue] || Jobs::DEFAULT_QUEUE).to_s
+        retries = kw.key?(:retries) ? kw[:retries] : Jobs::DEFAULT_RETRIES
+        args = (kw[:args] || {}).map { |aname, atype| { "name" => aname.to_s, "type" => atype.to_s } }
+        begin
+          Jobs.validate_job_spec!(name: name, queue: queue, retries: retries, args: args)
+        rescue ArgumentError => e
+          bad(node, e.message)
+        end
+        @job_nodes[name] = node
+        jobs_table[name] = { "name" => name, "queue" => queue, "retries" => retries, "args" => args }
+      end
+
+      mailer_nodes.each do |node, pos, kw, blk|
+        mname = pos[0].to_s
+        bad(node, "duplicate mailer `#{mname}`#{first_at(node, @mailer_nodes[mname])}") if @mailer_nodes.key?(mname)
+        bad(node, "mailer `#{mname}` collides with job `#{mname}`#{first_at(node, @job_nodes[mname])}") if @job_nodes.key?(mname)
+        from = kw[:from]
+        emails_list = []
+        emails_map = {}
+        each_child(blk, :mailer) do |enode, epos, ekw, eblk|
+          ename = epos[0].to_s
+          bad(enode, "duplicate email `#{ename}` in mailer `#{mname}`#{first_at(enode, emails_map.dig(ename, "node"))}") if emails_map.key?(ename)
+          eargs = (ekw[:args] || {}).map { |aname, atype| { "name" => aname.to_s, "type" => atype.to_s } }
+          entry = { "name" => ename, "args" => eargs, "from" => ekw[:from], "node" => enode, "blk" => eblk }
+          emails_list << { "name" => ename, "args" => eargs, "from" => ekw[:from] }
+          emails_map[ename] = entry
+        end
+        begin
+          Mailers.validate_mailer_spec!(name: mname, from: from, emails: emails_list)
+        rescue ArgumentError => e
+          bad(node, e.message)
+        end
+        @mailer_nodes[mname] = node
+        @mailer_emails[mname] = emails_map
+        mailers_table[mname] = { "name" => mname, "from" => from, "emails" => emails_map }
+      end
+    end
+
+    def lower_jobs_and_mailers(job_nodes, mailer_nodes, srv)
+      jobs_table = @flags["jobs"] || {}
+      job_nodes.each do |node, pos, _kw, blk|
+        name = pos[0].to_s
+        spec = jobs_table.fetch(name)
+        args = spec["args"]
+        job_args_as_fields = args.map { |a| { "name" => a["name"], "type" => a["type"] } }
+        body = R2rCore::Verbs.lower(lower_ctx(srv), {
+                                      slot: :route, mode: :body, blk: blk, label: "job `#{name}`",
+                                      input: { "fields" => job_args_as_fields },
+                                      helpers: @helper_table,
+                                      structs: srv["params"] + srv["records"],
+                                      opts: { kind: :job }
+                                    })
+        srv["jobs"] << {
+          "name" => name,
+          "queue" => spec["queue"],
+          "retries" => spec["retries"],
+          "args" => args,
+          "body" => body,
+          **located(node)
+        }
+      end
+
+      mailer_nodes.each do |node, pos, kw, _blk|
+        mname = pos[0].to_s
+        from = kw[:from]
+        emails_ir = []
+        (@mailer_emails[mname] || {}).each do |ename, info|
+          eargs = info["args"]
+          email_args_as_fields = eargs.map { |a| { "name" => a["name"], "type" => a["type"] } }
+          lowered = WebBody.new(BODY_SURFACE, @path, { "fields" => email_args_as_fields }, @regexes, srv["externs"], @flags,
+                                "email `#{mname}##{ename}`", @binding_modules, @helper_table, srv["params"] + srv["records"], [],
+                                kind: :email).lower_email(info["blk"], info["from"])
+          email_ir = {
+            "name" => ename,
+            "args" => eargs,
+            "to_expr" => lowered["to_expr"],
+            "subject_expr" => lowered["subject_expr"],
+            **located(info["node"])
+          }
+          email_ir["text_expr"] = lowered["text_expr"] if lowered["text_expr"]
+          email_ir["html_expr"] = lowered["html_expr"] if lowered["html_expr"]
+          email_ir["from_expr"] = lowered["from_expr"] if lowered["from_expr"]
+          emails_ir << email_ir
+        end
+        srv["mailers"] << { "name" => mname, "from" => from, "emails" => emails_ir, **located(node) }
+      end
+
+      if srv["database"] && !srv["mailers"].empty?
+        srv["mailers_use_jobs"] = true
+        srv["mailers"].each do |m|
+          m["emails"].each do |e|
+            jname = Mailers.synthetic_job_name(m["name"], e["name"])
+            if @job_nodes.key?(jname)
+              bad(@job_nodes[jname], "job `#{jname}` collides with synthetic mailer delivery job for `#{m['name']}##{e['name']}`")
+            end
+            bfn = Mailers.build_fn_name(m["name"], e["name"])
+            pass_args = e["args"].map { |a| a["name"] }.join(", ")
+            srv["jobs"] << {
+              "name" => jname,
+              "queue" => "mailers",
+              "retries" => Jobs::DEFAULT_RETRIES,
+              "args" => e["args"],
+              "body_rust" => "axum_dsl_mail_deliver_now(#{bfn}(#{pass_args})).await.map(|_| ())"
+            }
+          end
+        end
+      end
+    end
+
     # One `channel "Name", signed_stream:, room_param:, member_of:, on_subscribe:` of a cable: its IR hash.
     def cable_channel(node, name, kw, blk, earlier, cur, srv)
       unless name.match?(/\A[A-Z][A-Za-z0-9_]*(::[A-Z][A-Za-z0-9_]*)*\z/)
@@ -1946,7 +2204,8 @@ module AxumDsl
     LAYER_KEYWORDS = { "compression" => [], "cors" => [:origins], "timeout" => [:secs], "trace" => [:forwarded],
                        "fetch_metadata" => [], "csrf" => [], "rate_limit" => [:per, :burst, :path, :enabled],
                        "private_cache" => [:except],
-                       "rack_defaults" => RackDefaults::KEYWORDS, "front" => [:cache_mb, :enabled], "method_override" => [], "format_extension" => [] }.freeze
+                       "rack_defaults" => RackDefaults::KEYWORDS, "front" => [:cache_mb, :enabled], "method_override" => [], "format_extension" => [],
+                       "force_ssl" => %i[hsts_max_age subdomains preload except_paths enabled_env] }.freeze
     LAYER_ORIGIN = /\A[A-Za-z][A-Za-z0-9+.\-]*:\/\/[!-~]+\z/
     def add_layer(node, pos, kw, srv)
       name = pos[0].to_s
@@ -2041,6 +2300,33 @@ module AxumDsl
           entry["enabled"] = kw[:enabled].to_s
           (@enabled_nodes ||= {})["front"] = node
         end
+      when "force_ssl"
+        if kw.key?(:hsts_max_age)
+          val = kw[:hsts_max_age]
+          unless val == false || (val.is_a?(Integer) && !val.negative?)
+            bad(node, "`use_layer :force_ssl` `hsts_max_age:` must be a non-negative integer or `false`, got #{val.inspect}")
+          end
+          entry["hsts_max_age"] = val
+        end
+        entry["subdomains"] = kw[:subdomains] if kw.key?(:subdomains)
+        if kw.key?(:preload)
+          unless kw[:preload] == true || kw[:preload] == false
+            bad(node, "`use_layer :force_ssl` `preload:` must be true or false")
+          end
+          entry["preload"] = kw[:preload]
+        end
+        if kw.key?(:except_paths)
+          kw[:except_paths].each do |prefix|
+            bad(node, "`use_layer :force_ssl` `except_paths:` entry #{prefix.inspect} must start with /") unless prefix.start_with?("/")
+            bad(node, "`use_layer :force_ssl` `except_paths:` entry #{prefix.inspect} cannot carry ? or #") if prefix.include?("?") || prefix.include?("#")
+          end
+          entry["except_paths"] = kw[:except_paths]
+        end
+        if kw.key?(:enabled_env)
+          env_name = kw[:enabled_env]
+          bad(node, "`use_layer :force_ssl` `enabled_env:` must be a non-empty environment variable name") if env_name.empty? || env_name.match?(/[\x00-\x20\x7f]/)
+          entry["enabled_env"] = env_name
+        end
       end
       srv["layers"] << entry
     end
@@ -2076,8 +2362,9 @@ module AxumDsl
       %i[security_headers etag vary_accept].each { |key| entry[key.to_s] = true if kw[key] }
       %i[version revision].each { |key| entry[key.to_s] = kw[key].to_s if kw[key] }
       %i[preload refresh_cookies except].each do |key|
-        next unless kw[key]
+        next unless kw.key?(key)
 
+        bad(node, "`use_layer :rack_defaults` `#{key}:` expects an array of strings") unless kw[key].is_a?(Array)
         bad(node, "`use_layer :rack_defaults` `#{key}:` needs at least one entry; drop the keyword to leave that part off") if kw[key].empty?
         entry[key.to_s] = kw[key]
       end
@@ -2181,7 +2468,7 @@ module AxumDsl
     # the args check on, its parameters are read too: one TypedDict parameter (its fields) or plain parameters.
     def python_entry(node, rel, source, name, args_checked)
       unless defined?(PythonSig)
-        # the python_sig wave is not loaded yet: the entries are accepted but left unchecked
+        # PythonSig is not loaded: the entries are accepted but left unchecked
         return { "line" => nil, "checked" => false, "header" => "", "dict" => "", "dict_lines" => [] }
       end
       sig = begin
@@ -2736,7 +3023,7 @@ module AxumDsl
     RESERVED_HELPERS = %w[main check run_subprocess arith_error str_to_i str_to_int result rust setting
                           file_text file_path entry entry_args json text html halt redirect_to status content_type
                           etag params raise Integer current cookie set_cookie delete_cookie random_token request_ip
-                          request_base_url request request_path request_query request_method user_agent request_referrer turbo_frame_request? turbo_stream_request? transaction respond_to plain_text action_text_html request_body request_upload image_variant url_encode urlsafe_decode64 qr_code_svg opengraph_unfurl web_push webhook_post later active_storage_disk_path active_storage_verified_id active_storage_verified_key active_storage_direct_upload_url active_storage_disk_upload active_storage_key active_storage_blob_id rate_limited? respond cookie_header inline_disposition].freeze
+                          request_base_url request request_path request_query request_method user_agent request_referrer turbo_frame_request? turbo_stream_request? transaction respond_to plain_text action_text_html request_body request_upload image_variant url_encode urlsafe_decode64 qr_code_svg opengraph_unfurl web_push webhook_post later active_storage_disk_path active_storage_verified_id active_storage_verified_key active_storage_direct_upload_url active_storage_disk_upload active_storage_key active_storage_blob_id rate_limited? respond cookie_header inline_disposition perform_later perform_later_in mail].freeze
 
     # helper :guard, args: [:string], returns: :string do |url| ... end. Helpers are compiled in dependency
     # order (order_helpers), and one that reaches itself is refused, so recursion cannot happen. Types are never inferred.
@@ -3173,6 +3460,8 @@ module AxumDsl
       bad(node, "#{who}: `#{name}` is already a scope of the model") if model["scopes"].any? { |s| s["name"] == name }
       if kind == "belongs_to"
         %i[dependent through as].each { |key| bad(node, "#{who}: `#{key}:` applies to has_many and has_one, not belongs_to") if kw.key?(key) }
+      elsif kw.key?(:counter_cache)
+        bad(node, "#{who}: `counter_cache:` applies to belongs_to, not #{kind}")
       end
       default = kw.key?(:default) ? association_default(kw[:default], kind, who) : nil
       if kw[:through]
@@ -3186,8 +3475,9 @@ module AxumDsl
         bad(node, "#{who}: a condition lambda and `dependent:` can not be combined (it is not said whether destroy deletes every row or only those the condition names); leave one out") if kw[:dependent]
         conditions = association_conditions(pos[1], who)
       end
+      cc = kw[:counter_cache]
       model["associations"] << { "name" => name, "kind" => kind, "through" => kw[:through], "dependent" => kw[:dependent]&.to_s,
-                                 "table" => kw[:table], "model" => kw[:model], "foreign_key" => kw[:foreign_key], "as" => kw[:as], "conditions" => conditions, **(default ? { "default_current" => default } : {}), **located(node) }
+                                 "table" => kw[:table], "model" => kw[:model], "foreign_key" => kw[:foreign_key], "as" => kw[:as], "conditions" => conditions, **(default ? { "default_current" => default } : {}), **(cc ? { "counter_cache" => cc } : {}), **located(node) }
       (@model_member_nodes ||= {})[[model["name"], name]] = node
     end
 
@@ -4264,14 +4554,17 @@ module AxumDsl
     # The calls whose answer a database commit does not explain: a cached copy would repeat a random token, a
     # file read from disk, the caller's address (it is not in the cache key) or the result of Rust or a
     # subprocess the compiler cannot see into.
-    UNCACHEABLE_CALLS = %i[random_token send_file file_text request_ip request_body rust active_storage_key active_storage_disk_upload active_storage_direct_upload_url rate_limited?].freeze
+    UNCACHEABLE_CALLS = %i[random_token send_file file_text request_ip request_body rust active_storage_key active_storage_disk_upload active_storage_direct_upload_url rate_limited? perform_later perform_later_in].freeze
 
-    # `get "/x", cache: :private do ... end` (AP1, the reference is once-campfire-rust/crates/campfire/src/response_cache.rs):
+    # `get "/x", cache: :private do ... end` (modeled on once-campfire-rust/crates/campfire/src/response_cache.rs):
     # the whole response is kept until the next commit, so the route must be a read of the database, and the crate
     # must have one to watch.
     def check_route_cache(node, verb, path, blk, srv)
       bad(node, "route `#{verb} #{path}` has `cache: :private`, but only a `get` route can be cached; a `#{verb}` changes something, and a cached answer would skip it") unless verb == "get"
       bad(node, "route `get #{path}` has `cache: :private`, which watches the database for commits; declare `database :sqlite, path: \"...\"` or drop `cache:`") unless srv["database"]
+      if srv["database"]["adapter"] != "sqlite"
+        bad(node, "route `get #{path}` has `cache: :private`, which uses SQLite DB-generation tracking and is currently SQLite-only (not supported on `:#{srv['database']['adapter']}`)")
+      end
       call, name = uncacheable_call(blk, srv, [])
       return unless call
 
@@ -4280,6 +4573,9 @@ module AxumDsl
 
     # The first call in a node that a cache must not repeat, as [call node, how it is named]; a helper it calls is searched too.
     def uncacheable_call(node, srv, seen)
+      if node.is_a?(Prism::CallNode) && !node.receiver.nil? && %i[perform_later perform_later_in deliver_now deliver_later].include?(node.name)
+        return [node, node.name.to_s]
+      end
       if node.is_a?(Prism::CallNode) && node.receiver.nil?
         name = node.name.to_s
         return [node, name] if UNCACHEABLE_CALLS.include?(node.name) || srv["subprocs"].any? { |s| s["name"].to_s == name } || srv["externs"].key?(name)
@@ -4657,6 +4953,16 @@ module AxumDsl
         bad(node, "duplicate `set :trust_forwarded_for`#{first_at(node, @trust_forwarded_for_node)}") if @trust_forwarded_for_node
         srv["trust_forwarded_for"] = value
         @trust_forwarded_for_node = node
+      when :workspace
+        bad(node, "`set :workspace` is true or false, written out") unless value == true || value == false
+        bad(node, "duplicate `set :workspace`#{first_at(node, @workspace_node)}") if @workspace_node
+        @workspace_node = node
+        srv["workspace"] = true if value
+      when :dev_mail_inbox
+        bad(node, "`set :dev_mail_inbox` is true or false, written out") unless value == true || value == false
+        bad(node, "duplicate `set :dev_mail_inbox`#{first_at(node, @dev_mail_inbox_node)}") if @dev_mail_inbox_node
+        @dev_mail_inbox_node = node
+        srv["dev_mail_inbox"] = true if value
       end
     end
 
@@ -4933,6 +5239,10 @@ module AxumDsl
           out[key] = value(el.value, :snake)
         end
         return out
+      end
+      if want == :strs_or_bool
+        return node.is_a?(Prism::TrueNode) if node.is_a?(Prism::TrueNode) || node.is_a?(Prism::FalseNode)
+        return value(node, :strs)
       end
       if want == :strs
         bad(node, "expected an array of string literals, got #{nodename(node)}") unless node.is_a?(Prism::ArrayNode)

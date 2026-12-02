@@ -28,6 +28,57 @@ module AxumDsl
       bad(n, "unsupported method `#{name}` on a time; a time has: #{TIME_METHODS}")
     end
 
+    # utc_now: current UTC wall-clock timestamp formatted as SQLite's strftime('%Y-%m-%d %H:%M:%f', 'now').
+    def utc_now_call(n, args)
+      bad(n, "`utc_now` takes no arguments") unless args.empty?
+      (@flags["helpers"] ||= {})["utc_stamp"] = true
+      ["axum_dsl_utc_stamp(0)", :time, true]
+    end
+
+    # utc_ago(secs): UTC wall-clock timestamp `secs` seconds ago, matching strftime('%Y-%m-%d %H:%M:%f', 'now', '-N seconds').
+    def utc_ago_call(n, args, env)
+      bad(n, "`utc_ago` takes one integer argument (seconds)") unless args.size == 1
+      secs = expr(args[0], env)
+      code = coerce(secs[0], secs[1], :i64) or
+        bad(args[0], "`utc_ago` seconds must be an integer, got #{TypeNames.display(secs[1])}")
+      (@flags["helpers"] ||= {})["utc_stamp"] = true
+      ["axum_dsl_utc_stamp(-(#{code}))", :time, true]
+    end
+
+    # RecordName.new(field: value, ...) constructs a declared `record` struct in memory without a SQL query;
+    # any `from:` list fields default to Vec::new().
+    def record_new_call(n, args, env)
+      sname = n.receiver.name.to_s
+      st = @structs.find { |s| s["kind"] == "record" && s["name"] == sname } or
+        bad(n, "unknown record `#{sname}`")
+      scalar_fields = st["fields"].reject { |f| f["from"] }
+      names = scalar_fields.map { |f| f["name"] }
+      kw = args.size == 1 && args[0].is_a?(Prism::KeywordHashNode) ? args[0].elements : nil
+      bad(n, "#{sname}.new(...) takes keyword arguments for each field: #{names.join(', ')}") unless kw
+      given = {}
+      kw.each do |el|
+        bad(el, "unsupported #{nodename(el)} in #{sname}.new(...) (use `field: value`)") unless el.is_a?(Prism::AssocNode) && el.key.is_a?(Prism::SymbolNode)
+        key = el.key.unescaped
+        bad(el, "#{sname} has no field `#{key}` (it has: #{names.join(', ')})", word: key, from: names) unless names.include?(key)
+        bad(el, "duplicate `#{key}:`") if given.key?(key)
+        given[key] = el.value
+      end
+      missing = names - given.keys
+      bad(n, "#{sname}.new is missing #{missing.map { |x| "`#{x}:`" }.join(', ')}") unless missing.empty?
+      parts = st["fields"].map do |f|
+        next "#{f['name']}: Vec::new()" if f["from"]
+
+        node = given.fetch(f["name"])
+        code, type, = expr(node, env)
+        want = field_type(f)
+        fits = coerce(code, type, want) or
+          bad(node, "`#{f['name']}:` of #{sname} needs #{want == :string ? 'a string' : want}, got #{TypeNames.display(type)}")
+        fits = "#{fits}.clone()" if var_read?(node) && (%i[string time strs i64s ostr otime].include?(want) || MAPS.key?(want))
+        "#{f['name']}: #{fits}"
+      end
+      ["#{sname} { #{parts.join(', ')} }", :"struct:#{sname}", true]
+    end
+
 
     # result(:Name, field: value, ...) builds a tool's structured result. Every field is given exactly once and
     # each value has to fit its field's type, so a result can never be missing or mistyped.
@@ -215,7 +266,7 @@ module AxumDsl
     # has that type (nil-able when optional).
     def setting_call(node, args)
       bad(node, "setting(:name) takes the name of a setting declared with `setting :name, env: \"...\"`") unless args.size == 1 && args[0].is_a?(Prism::SymbolNode)
-      unless @route || @kind == :current || @tool.to_s.start_with?("tool ", "prompt ", "resource ")
+      unless @route || %i[current job email].include?(@kind) || @tool.to_s.start_with?("tool ", "prompt ", "resource ")
         bad(node, "settings are read in a route or a filter body, not in a helper or a binding")
       end
       name = args[0].unescaped
@@ -382,46 +433,106 @@ module AxumDsl
       ["axum_dsl_rails_signed_global_id(settings().#{secret}.as_bytes(), #{model_arg}, #{id_arg}, #{AxumDsl.rstr(app)}, #{AxumDsl.rstr(purpose)})", :string, true]
     end
 
-    # json_object("name" => value, ...): one JSON object as a string, with keys written out and values of
-    # different types (a string, integer, float or bool). It is for a JSON response built from query records,
-    # where a map literal's keys would have to share one value type.
+    # json_object("name" => value, ...): one JSON object as a string, serialized directly into a single
+    # pre-sized String buffer in exact written key order (zero serde_json::Value / Map allocations).
+    # Nested json_object values append straight into the same buffer.
     def json_object_call(node, args, env)
-      (@flags["builtins"] ||= {})["json_object"] = true # the crate's serde_json keeps the keys in written order
-      ["#{json_object_value(node, args, env)}.to_string()", :string, true]
+      (@flags["builtins"] ||= {})["json_object"] = true
+      stmts = []
+      cap = json_object_emit_into(node, args, env, stmts)
+      if stmts.size == 1 && stmts[0] == '__j.push_str("{}")'
+        ["\"{}\".to_string()", :string, true]
+      else
+        ["match String::with_capacity(#{cap}) { mut __j => { #{stmts.join('; ')}; __j } }", :string, true]
+      end
     end
 
-    # The serde_json value a json_object is; a json_object that is another's value is nested as an object, not a string.
-    def json_object_value(node, args, env)
+    # Borrows a :string / :ostr expression without a pointless `.clone()` right before `&...`
+    # (e.g. `c.text.clone()` -> `&c.text`, `name.clone()` -> `&name`).
+    def json_borrow_expr(v)
+      code = wrap(v)
+      if code.match?(/\A[A-Za-z_][A-Za-z0-9_]*(?:\(\))?(?:\.[A-Za-z_][A-Za-z0-9_]*)*\.clone\(\)\z/)
+        "&#{code.delete_suffix('.clone()')}"
+      else
+        "&#{code}"
+      end
+    end
+
+    # Appends one JSON object directly into `__j`, returning a static capacity estimate in bytes.
+    def json_object_emit_into(node, args, env, stmts)
       hash = args[0]
       elements = (hash.is_a?(Prism::HashNode) || hash.is_a?(Prism::KeywordHashNode)) ? hash.elements : args
       bad(node, "json_object takes `\"key\" => value` pairs") unless elements.all? { |el| el.is_a?(Prism::AssocNode) }
-      pairs = elements.map do |el|
+      if elements.empty?
+        stmts << '__j.push_str("{}")'
+        return 2
+      end
+      cap = 1 # closing '}'
+      elements.each_with_index do |el, idx|
         bad(el, "json_object is `\"key\" => value` pairs") unless el.is_a?(Prism::AssocNode)
         bad(el.key, "a json_object key is a string literal") unless el.key.is_a?(Prism::StringNode)
+        prefix = "#{idx == 0 ? '{' : ','}#{JSON.generate(el.key.unescaped)}:"
+        cap += prefix.bytesize
+        stmts << "__j.push_str(#{AxumDsl.rstr(prefix)})"
         if el.value.is_a?(Prism::CallNode) && el.value.name == :json_object && el.value.receiver.nil?
-          next [el.key.unescaped, json_object_value(el.value, args_of(el.value), env)]
+          cap += json_object_emit_into(el.value, args_of(el.value), env, stmts)
+          next
         end
         v = expr(el.value, env)
         # A nil-able string, number or bool is JSON's null when it is nil (Ruby's to_json writes nil as null).
-        if OPT.key?(v[1]) && %i[string i64 f64 bool].include?(OPT.fetch(v[1]))
-          next [el.key.unescaped, wrap(v)]
+        if OPT.key?(v[1])
+          case OPT.fetch(v[1])
+          when :string
+            cap += 48
+            stmts << "match #{json_borrow_expr(v)} { Some(__v) => axum_dsl_json_push_str(&mut __j, __v), None => __j.push_str(\"null\") }"
+          when :i64
+            cap += 8
+            stmts << "match #{v[0]} { Some(__v) => axum_dsl_json_push_i64(&mut __j, __v), None => __j.push_str(\"null\") }"
+          when :f64
+            cap += 12
+            stmts << "match #{v[0]} { Some(__v) => axum_dsl_json_push_f64(&mut __j, __v), None => __j.push_str(\"null\") }"
+          when :bool
+            cap += 5
+            stmts << "__j.push_str(match #{v[0]} { Some(true) => \"true\", Some(false) => \"false\", None => \"null\" })"
+          else
+            bad(el.value, "a json_object value cannot be nil; use `|| default`")
+          end
+          next
         end
-        bad(el.value, "a json_object value cannot be nil; use `|| default`") if OPT.key?(v[1])
-        bad(el.value, "a json_object value is a string, number or bool, got #{TypeNames.display(v[1])}") unless %i[str string int i32 i64 f64 bool].include?(v[1])
-        code = v[1] == :str ? "#{v[0]}.to_string()" : (v[1] == :i32 ? "(#{v[0]} as i64)" : v[0])
-        [el.key.unescaped, code]
+        case v[1]
+        when :str
+          cap += 48
+          stmts << "axum_dsl_json_push_str(&mut __j, #{v[0]})"
+        when :string
+          cap += 48
+          stmts << "axum_dsl_json_push_str(&mut __j, #{json_borrow_expr(v)})"
+        when :int, :i64
+          cap += 8
+          stmts << "axum_dsl_json_push_i64(&mut __j, #{v[0]})"
+        when :i32
+          cap += 8
+          stmts << "axum_dsl_json_push_i64(&mut __j, i64::from(#{v[0]}))"
+        when :f64
+          cap += 12
+          stmts << "axum_dsl_json_push_f64(&mut __j, #{v[0]})"
+        when :bool
+          cap += 5
+          stmts << "__j.push_str(if #{v[0]} { \"true\" } else { \"false\" })"
+        else
+          bad(el.value, "a json_object value is a string, number or bool, got #{TypeNames.display(v[1])}")
+        end
       end
-      fields = pairs.map { |k, code| "#{AxumDsl.rstr(k)}: #{code}" }.join(", ")
-      "::serde_json::json!({ #{fields} })"
+      stmts << "__j.push('}')"
+      cap
     end
 
-    # json_array(["{\"a\":1}", ...]): a JSON array of already-serialized objects; the caller builds each
-    # element with json_object.
+    # json_array(["{\"a\":1}", ...]): a JSON array of already-serialized objects; built in one exact-capacity
+    # String buffer (zero intermediate join allocation).
     def json_array_call(node, args, env)
       bad(node, "json_array takes one list of JSON strings") unless args.size == 1
       v = expr(args[0], env)
       bad(args[0], "json_array takes a list of strings, got #{TypeNames.display(v[1])}") unless v[1] == :strs || LISTS[v[1]] == :string
-      ["format!(\"[{}]\", #{wrap(v)}.join(\",\"))", :string, true]
+      ["match &#{wrap(v)} { __items => { let __cap: usize = if __items.is_empty() { 2 } else { 1 + __items.iter().map(|__s| __s.len() + 1).sum::<usize>() }; let mut __j = String::with_capacity(__cap); __j.push('['); for (__i, __s) in __items.iter().enumerate() { if __i > 0 { __j.push(','); } __j.push_str(__s); } __j.push(']'); __j } }", :string, true]
     end
 
 
@@ -678,7 +789,7 @@ module AxumDsl
     # and belongs to a route body.
     def opengraph_unfurl_call(node, args, env)
       bad(node, "opengraph_unfurl takes exactly one string, the URL") unless args.size == 1
-      bad(node, "opengraph_unfurl fetches a URL, so it is for a route body, not #{@helper ? 'a helper' : "a #{@kind} body"}") unless @route && !@helper && @kind != :error
+      bad(node, "opengraph_unfurl fetches a URL, so it is for a route or job body, not #{@helper ? 'a helper' : "a #{@kind} body"}") unless (@route || @kind == :job) && !@helper && @kind != :error
       url = expr(args[0], env)
       bad(args[0], "opengraph_unfurl takes a string, got #{TypeNames.display(url[1])}") unless %i[str string].include?(url[1])
       (@flags["builtins"] ||= {})["opengraph_unfurl"] = true
@@ -697,7 +808,7 @@ module AxumDsl
       unless args.size == WEB_PUSH_ARGS.size
         bad(node, "web_push takes #{WEB_PUSH_ARGS.size} strings: #{WEB_PUSH_ARGS.join(', ')}")
       end
-      bad(node, "web_push sends a request, so it is for a route body") unless @route && !@helper && @kind == :route
+      bad(node, "web_push sends a request, so it is for a route or job body") unless (@route || @kind == :job) && !@helper && %i[route job].include?(@kind)
       parts = args.zip(WEB_PUSH_ARGS).map do |arg, label|
         v = expr(arg, env)
         ok = %i[str string].include?(v[1]) || (label == "vapid_private" && v[1] == :secret) # the signing key may be a secret setting
@@ -714,7 +825,7 @@ module AxumDsl
     # (lib/axum_dsl/webhook.rb). It sends a request, so it is async and belongs to a route body, normally in `later`.
     def webhook_post_call(node, args, env)
       bad(node, "webhook_post takes two strings: the URL and the JSON payload") unless args.size == 2
-      bad(node, "webhook_post sends a request, so it is for a route body") unless @route && !@helper && @kind == :route
+      bad(node, "webhook_post sends a request, so it is for a route or job body") unless (@route || @kind == :job) && !@helper && %i[route job].include?(@kind)
       parts = args.zip(%w[url payload]).map do |arg, label|
         v = expr(arg, env)
         bad(arg, "webhook_post's `#{label}` is a string, got #{TypeNames.display(v[1])}") unless %i[str string].include?(v[1])
@@ -804,7 +915,7 @@ module AxumDsl
       unless @in_transaction
         bad(node, "#{what} runs #{info['statements'].size} statements that must stand or fall together, so it is called inside a transaction: `transaction do attach(:#{name}, ...) end`")
       end
-      bad(node, "#{what} runs in a route, a filter or a `current` body, not in a helper or a binding") unless @route || %i[current cable].include?(@kind)
+      bad(node, "#{what} runs in a route, a filter or a `current` body, not in a helper or a binding") unless @route || %i[current cable job].include?(@kind)
       bad(node, "#{what} cannot run in the `error` filter: it answers a request that already failed") if @kind == :error
       owner = transaction_arg_value(pos[1], env, what, "owner id")
       owner_code = helper_arg(pos[1], owner, :i64, "attach", "owner id", what)
@@ -842,7 +953,8 @@ module AxumDsl
         end
         (@flags["used_queries"] ||= {})[sname] = true
         (@flags["queries_in_tx"] ||= {})[sname] = true
-        call = "#{Db.on_name(q)}(__tx, #{parts.join(', ')})?"
+        suffix = @flags["database_adapter"] == "mysql" ? ".await?" : "?"
+        call = "#{Db.on_name(q)}(__tx, #{parts.join(', ')})#{suffix}"
         q["kind"] == "query" ? "let __ids_#{sname} = #{call};" : "#{call};"
       end
     end
@@ -862,7 +974,7 @@ module AxumDsl
         bad(args[0], "no model declares `has_one_attached :#{name}` (declared: #{attached.keys.map { |k| ":#{k}" }.join(', ')})", word: name, from: attached.keys)
       what = "purge(:#{name})"
       bad(node, "#{what} runs #{info['purge_run'].size} statements that must stand or fall together, so it is called inside a transaction: `transaction do purge(:#{name}, ...) end`") unless @in_transaction
-      bad(node, "#{what} runs in a route, a filter or a `current` body, not in a helper or a binding") unless @route || %i[current cable].include?(@kind)
+      bad(node, "#{what} runs in a route, a filter or a `current` body, not in a helper or a binding") unless @route || %i[current cable job].include?(@kind)
       bad(node, "#{what} cannot run in the `error` filter: it answers a request that already failed") if @kind == :error
       owner = transaction_arg_value(args[1], env, what, "owner id")
       owner_code = helper_arg(args[1], owner, :i64, "purge", "owner id", what)
@@ -1105,9 +1217,9 @@ module AxumDsl
     REQUEST_KINDS = %i[route before current].freeze
     SAME_SITE = { lax: "Lax", strict: "Strict", none: "None" }.freeze
     # The keywords set_cookie takes: the attributes, then `signed:`/`format:` (a plain cookie has no format).
-    COOKIE_KEYWORDS = %i[http_only same_site secure permanent max_age signed format].freeze
-    # The keywords cookie (a read) takes. `format:` applies only to a signed cookie.
-    COOKIE_READ_KEYWORDS = %i[signed format].freeze
+    COOKIE_KEYWORDS = %i[http_only same_site secure permanent max_age signed format encrypted].freeze
+    # The keywords cookie (a read) takes. `format:` applies only to a signed/encrypted cookie.
+    COOKIE_READ_KEYWORDS = %i[signed format encrypted].freeze
     # Rails' `permanent` cookie: twenty years (a Rails year is 365.2425 days), as a Max-Age in seconds.
     PERMANENT_MAX_AGE = 20 * 31_556_952
     # The functions of the built-in Bcrypt module, and how many arguments each takes.
@@ -1177,7 +1289,7 @@ module AxumDsl
     def default_cookie_format = @flags["cookie_format"] || "hmac"
 
     def cookie_format_value(value, what)
-      formats = AxumDsl::Cookies::FORMATS.keys
+      formats = AxumDsl::Cookies::ALL_FORMATS.keys
       unless value.is_a?(Prism::SymbolNode) && formats.include?(value.unescaped)
         bad(value, "#{what} `format:` is #{formats.map { |format| ":#{format}" }.join(', ')}, written out")
       end
@@ -1187,7 +1299,7 @@ module AxumDsl
     # A read's keywords: `signed:` (true or false, default true) and `format:` (a symbol, default the
     # declaration's). `format:` on an unsigned cookie is refused: there is no signature to format.
     def cookie_read_options(kwn)
-      o = { signed: true, format: default_cookie_format }
+      o = { signed: true, format: default_cookie_format, encrypted: false }
       seen = {}
       (kwn ? kwn.elements : []).each do |el|
         bad(el, "unsupported #{nodename(el)} in cookie (write `signed: false`)") unless el.is_a?(Prism::AssocNode) && el.key.is_a?(Prism::SymbolNode)
@@ -1202,10 +1314,20 @@ module AxumDsl
         when :signed
           bad(v, "cookie `signed:` is true or false, written out") unless v.is_a?(Prism::TrueNode) || v.is_a?(Prism::FalseNode)
           o[:signed] = v.is_a?(Prism::TrueNode)
+        when :encrypted
+          bad(v, "cookie `encrypted:` is true or false, written out") unless v.is_a?(Prism::TrueNode) || v.is_a?(Prism::FalseNode)
+          o[:encrypted] = v.is_a?(Prism::TrueNode)
         when :format
           o[:format] = cookie_format_value(v, "cookie")
         end
       end
+      if o[:encrypted] && !o[:signed]
+        bad(kwn, "cookie: `encrypted: true` cannot be combined with `signed: false`")
+      end
+      if o[:encrypted] && seen[:format] && o[:format] != "encrypted"
+        bad(kwn, "cookie: `encrypted: true` cannot be combined with `format: :#{o[:format]}`")
+      end
+      o[:format] = "encrypted" if o[:encrypted]
       if seen[:format] && !o[:signed]
         bad(kwn, "cookie: `format:` applies to a signed cookie, and `signed: false` reads no signature")
       end
@@ -1257,7 +1379,7 @@ module AxumDsl
     # The keywords of set_cookie, each a literal: [defaults, then what the call wrote]. A cookie is signed
     # unless `signed: false`; `format:` picks the signature's wire format and is refused on a plain cookie.
     def cookie_options(kwn)
-      o = { http_only: true, same_site: :lax, secure: false, permanent: false, max_age: nil, signed: true, format: nil }
+      o = { http_only: true, same_site: :lax, secure: false, permanent: false, max_age: nil, signed: true, format: nil, encrypted: false }
       seen = {}
       (kwn ? kwn.elements : []).each do |el|
         bad(el, "unsupported #{nodename(el)} in set_cookie (write `http_only: true`)") unless el.is_a?(Prism::AssocNode) && el.key.is_a?(Prism::SymbolNode)
@@ -1284,6 +1406,13 @@ module AxumDsl
           o[key] = v.is_a?(Prism::TrueNode)
         end
       end
+      if o[:encrypted] && !o[:signed]
+        bad(kwn, "set_cookie: `encrypted: true` cannot be combined with `signed: false`")
+      end
+      if o[:encrypted] && seen[:format] && o[:format] != "encrypted"
+        bad(kwn, "set_cookie: `encrypted: true` cannot be combined with `format: :#{o[:format]}`")
+      end
+      o[:format] = "encrypted" if o[:encrypted]
       if seen[:format] && !o[:signed]
         bad(kwn, "set_cookie: `format:` applies to a signed cookie, and `signed: false` writes no signature")
       end

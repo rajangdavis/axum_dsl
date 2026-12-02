@@ -303,6 +303,43 @@ class TestCompiledPaths < Minitest::Test
     refute_includes main, "deadpool_sqlite", "no pool in the emitted code"
   end
 
+  # WAL checkpoint coordination runs on the writer thread AFTER replying to the caller, while cache commit
+  # invalidation stays synchronous BEFORE tx.send so read-your-own-writes holds.
+  def test_wal_checkpoint_runs_after_reply_and_coordinates_passive_vs_restart
+    main = compile(<<~RB)
+      database :sqlite, path: "x.db"
+
+      query :count_messages, args: {}, returns: :i64, sql: "SELECT COUNT(*) FROM messages"
+      execute :touch_message, args: { id: :i64 }, sql: "UPDATE messages SET body = body WHERE id = :id"
+
+      get "/messages", cache: :private do
+        text(count_messages.to_s)
+      end
+
+      post "/messages" do
+        touch_message(id: 1)
+        text("ok")
+      end
+    RB
+    assert_includes main, "const DB_WAL_HARD_LIMIT_PAGES: i32 = 16_000;"
+    assert_includes main, "static DB_RESTART_WANTED: std::sync::atomic::AtomicBool"
+    assert_includes main, "static DB_RESTART_BACKOFF_UNTIL: std::sync::atomic::AtomicI32"
+    assert_includes main, "DB_CHECKPOINT_RUNNING.try_lock().ok()"
+    assert_includes main, "if DB_RESTART_WANTED.load(std::sync::atomic::Ordering::Acquire)"
+    refute_includes main, "pages + DB_AUTOCHECKPOINT_PAGES < DB_WAL_LIMIT_PAGES"
+    assert_includes main, "fn db_checkpoint(__c: &rusqlite::Connection, mode: &str) -> bool {"
+
+    write_fn = main[main.index("async fn db_write<")..main.index("async fn db_run<")]
+    cache_pos = write_fn.index("axum_dsl_cache_note_commit();")
+    gen_pos = write_fn.index("db_table_gen_commit();")
+    send_pos = write_fn.index("let _ = tx.send(__out);")
+    ckpt_pos = write_fn.index("db_after_write_checkpoint(__c);")
+    assert cache_pos && gen_pos && send_pos && ckpt_pos, "db_write must emit cache invalidation, reply, and post-reply checkpoint"
+    assert_operator cache_pos, :<, send_pos, "cache invalidation must precede tx.send for read-your-own-writes"
+    assert_operator gen_pos, :<, send_pos, "table-gen commit must precede tx.send for read-your-own-writes"
+    assert_operator send_pos, :<, ckpt_pos, "checkpoint coordination must run after tx.send"
+  end
+
   # A route rendering views/home.html with the string list `names` and the integer list `ns`.
   def lists_main(view, views: {}, locals: '{ names: ["a", "b"], ns: [1, 2] }')
     compile(%(get "/" do\n  render :home, locals: #{locals}\nend\n), views: views.merge("views/home.html" => view))

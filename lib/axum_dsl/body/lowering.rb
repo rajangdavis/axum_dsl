@@ -82,6 +82,13 @@ module AxumDsl
         @declared << [n.to_sym, blk.parameters.parameters.requireds[i], "parameter"]
         note_decl(blk.parameters.parameters.requireds[i].location, n.to_sym, "parameter", env[n.to_sym])
       end
+      if @kind == :job && blk.parameters.nil? && !@types.empty?
+        @method_names = (@method_names || {}).dup
+        @types.each do |aname, atype|
+          env[aname.to_sym] = atype
+          @method_names[aname] = true
+        end
+      end
       lower_body(blk.body, env, names, blk, output)
     end
 
@@ -98,6 +105,7 @@ module AxumDsl
 
     def lower_body(st, env, names, node, output)
       @ret = :"struct:#{output}" if output
+      @ret = :unit if @kind == :job
       bad(node, "empty body") unless st
       bad(st, "unsupported #{nodename(st)} as body") unless st.is_a?(Prism::StatementsNode)
       first = []
@@ -137,6 +145,9 @@ module AxumDsl
         e = "vec![#{e}]" if t == :block
       elsif %i[rcontent rcontents].include?(t)
         e = "vec![#{e}]" if t == :rcontent
+      elsif @kind == :job
+        bad(st, "a job body cannot return an HTTP response") if t == :response
+        e = "#{e}.to_string()" if t == :str
       else
         built = resource_body? ? "text(...) or blob(...)" : "text(...) or image(...)"
         ok = %i[string str unit].include?(t) || (@route && t == :response)
@@ -148,12 +159,13 @@ module AxumDsl
              elsif %i[block blocks].include?(t) then "blocks"
              elsif %i[rcontent rcontents].include?(t) then "rcontents"
              elsif t == :response then "response"
-             elsif t == :unit then "unit"
+             elsif t == :unit || @kind == :job then "unit"
              else "string"
              end
       body = { "args" => names, "locals" => lets, "expr" => e, "type" => type, "fallible" => @fallible,
                "raises" => raises_ir, "later_raises" => later_raises_ir, "rescued" => rescued_ir, "uses_async" => @uses_async, "async_reason" => @async_reason, "uses_uri" => @used_read_uri,
                "content_type" => @content_type&.to_s, "status" => @status, "headers" => @headers, "etag" => @etag }
+      body["fresh_when"] = @fresh_when if @fresh_when
       body["computed_headers"] = @computed_headers unless @computed_headers.empty?
       body["errors"] = true if @errors_used
       body["request"] = @needs.keys.map(&:to_s).sort unless @needs.empty?
@@ -173,7 +185,7 @@ module AxumDsl
              elsif what == "local" then "remove it, or use it"
              elsif what.to_s.start_with?("provided by") then "remove `provides:` from the filter, or read it in the action or a later filter"
              elsif @helper then "remove it from the helper's `args:` and its |...| list"
-             elsif @kind == :cable then "remove it from the |...| list"
+             elsif %i[cable job email].include?(@kind) then "remove it from the |...| list"
              else "remove it from the |...| list (callers still send that field)"
              end
       bad(node, "#{what} `#{name}` is never read; #{hint}")
@@ -274,7 +286,6 @@ module AxumDsl
       bad(n, "unsupported #{nodename(n)} as a statement (only `name = expr`, a guard clause, `status(...)`, `content_type(...)`, `headers(...)`, a bare `execute`/`query` call or `.each { ... }` before the last expression)#{top_level_hint(n)}") unless n.is_a?(Prism::LocalVariableWriteNode)
       bad(n, "`#{n.name}` is already defined (no reassignment)") if env.key?(n.name)
       bad(n, "local `#{n.name}` would share its Rust name with `@#{n.name}`; rename one of them") if env.key?(:"@#{n.name}")
-      # params[:x] compiles to the Rust binding `x`, so a local of that name would hide it from every later params[:x].
       # params[:x] compiles to the Rust binding `x`, so a local named `x` hides it from every params[:x] after it
       # (params_read refuses those reads); `x = params[:x]` only rebinds the same value.
       rebind = n.value.is_a?(Prism::CallNode) && n.value.name == :[] && n.value.receiver.is_a?(Prism::CallNode) &&
@@ -328,7 +339,7 @@ module AxumDsl
       reject_in_record_method(node) if @record_method
       args = node.arguments ? node.arguments.arguments : []
       # A channel callback that does not answer a value leaves with a bare `return`, as a guard clause does.
-      return ["return Ok(())", :never, false] if @kind == :cable && @ret == :unit && args.empty?
+      return ["return Ok(())", :never, false] if %i[cable job].include?(@kind) && @ret == :unit && args.empty?
 
       bad(node, "`return` needs exactly one string value") unless args.size == 1
       v = expr(args[0], env)

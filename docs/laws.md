@@ -33,7 +33,7 @@ end
 - A failure names the law, its DSL line and the shrunk minimal input:
 
   ```
-  law add_commutes (laws.axum.rb:24) does not hold: returned false
+  law add_commutes (laws.rbst:24) does not hold: returned false
     minimal failing input: (0, 7)
   ```
 

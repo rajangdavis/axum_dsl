@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 module AxumDsl
-  # `get "/x", cache: :private do ... end` (WAVE-PLAN AP1): the whole response of a GET route is kept in memory and
+  # `get "/x", cache: :private do ... end`: the whole response of a GET route is kept in memory and
   # answers a repeat of the same request without running the route body. The reference is
   # once-campfire-rust/crates/campfire/src/response_cache.rs, whose rules are kept:
   #
@@ -101,8 +101,7 @@ module AxumDsl
       // Concurrent misses on the same (generation, key) coalesce via `inflight`.
       struct AxumDslCache {
           generation: ::std::sync::atomic::AtomicU64,
-          admitted_generation: ::std::sync::atomic::AtomicU64,
-          wake_observer: ::std::sync::mpsc::SyncSender<()>,
+          own_commits: ::std::sync::atomic::AtomicU64,
           entries: ::std::sync::RwLock<AxumDslCacheEntries>,
           inflight: ::std::sync::Mutex<::std::collections::HashMap<(u64, [u8; 32]), ::tokio::sync::watch::Receiver<bool>>>,
           capacity: usize,
@@ -132,11 +131,9 @@ module AxumDsl
               order: ::std::collections::VecDeque::new(),
               bytes: 0,
           };
-          let (wake_tx, wake_rx) = ::std::sync::mpsc::sync_channel::<()>(1);
           let cache = AxumDslCache {
               generation: ::std::sync::atomic::AtomicU64::new(1),
-              admitted_generation: ::std::sync::atomic::AtomicU64::new(0),
-              wake_observer: wake_tx,
+              own_commits: ::std::sync::atomic::AtomicU64::new(0),
               entries: ::std::sync::RwLock::new(entries),
               inflight: ::std::sync::Mutex::new(::std::collections::HashMap::new()),
               capacity,
@@ -149,9 +146,10 @@ module AxumDsl
               .name("db-cache-observer".into())
               .spawn(move || {
                   let Some(cache) = AXUM_DSL_CACHE.get() else { return };
+                  let mut last_own = 0u64;
                   loop {
-                      let woken_by_own = wake_rx.recv_timeout(::std::time::Duration::from_millis(1)).is_ok();
-                      let gen_before = cache.generation.load(::std::sync::atomic::Ordering::Acquire);
+                      ::std::thread::sleep(::std::time::Duration::from_millis(1));
+                      let own_before = cache.own_commits.load(::std::sync::atomic::Ordering::Acquire);
                       // An observer error cannot say what changed, so it counts as a commit.
                       let current = obs
                           .db
@@ -159,11 +157,15 @@ module AxumDsl
                           .unwrap_or(obs.seen.wrapping_add(1));
                       if current != obs.seen {
                           obs.seen = current;
-                          let admitted = cache.admitted_generation.load(::std::sync::atomic::Ordering::Acquire);
-                          if !woken_by_own || admitted >= gen_before {
+                          let own_after = cache.own_commits.load(::std::sync::atomic::Ordering::Acquire);
+                          let own_changed = own_before != last_own || own_after != last_own;
+                          last_own = own_after;
+                          if !own_changed {
                               cache.generation.fetch_add(1, ::std::sync::atomic::Ordering::Release);
                               db_table_gen_bump_all();
                           }
+                      } else {
+                          last_own = own_before;
                       }
                   }
               })
@@ -171,11 +173,11 @@ module AxumDsl
           Ok(())
       }
 
-      // An own commit: advance generation atomically before the write returns and wake the observer off the writer thread.
+      // An own commit: advance generation and own_commits atomically before the write returns (zero syscalls).
       fn axum_dsl_cache_note_commit() {
           if let Some(cache) = AXUM_DSL_CACHE.get() {
+              cache.own_commits.fetch_add(1, ::std::sync::atomic::Ordering::Relaxed);
               cache.generation.fetch_add(1, ::std::sync::atomic::Ordering::Release);
-              let _ = cache.wake_observer.try_send(());
           }
       }
 
@@ -395,7 +397,6 @@ module AxumDsl
           inner.bytes += entry.size;
           inner.order.push_back(key);
           inner.entries.insert(key, ::std::sync::Arc::new(entry));
-          cache.admitted_generation.fetch_max(generation, ::std::sync::atomic::Ordering::Release);
       }
 
       // The first thing a cached route does, after every `before` filter has let the request through, so an

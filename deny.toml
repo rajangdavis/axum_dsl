@@ -1,11 +1,9 @@
 # cargo-deny policy for the vetted dependency set (lib/axum_dsl/vetted/Cargo.lock). Run: make deny
 #
-# License policy. The owner, 2026-11-12: "I don't have licenses that I knowingly don't accept, I guess any
-# that opens me to liability or requires that I pay after X amount of money."
-# And, the same day: "(GPL, LGPL, AGPL) -> totally cool, everything I am releasing is AGPL", and for MPL-2.0:
-# "can I do a warning ... I will try to avoid".
-# The list below is an engineering default drawn from those sentences, not legal advice: permissive licenses
-# and the copyleft licenses that can be combined into an AGPL-3.0 release. GPL-2.0-only and LGPL-2.0-only are
+# License policy (engineering default, not legal advice): allow permissive licenses and copyleft licenses
+# that can be combined into an AGPL-3.0 release; reject source-available, usage/revenue-limited, or
+# liability-exposing licenses, and warn on MPL-2.0 so it can be avoided where practical.
+# GPL-2.0-only and LGPL-2.0-only are
 # left out on purpose: "version 2 only" code cannot be relicensed into a version 3 work, so a human should look.
 # Source-available or usage/revenue-limited licenses (BUSL-1.1, SSPL-1.0, Elastic-2.0, Commons-Clause,
 # PolyForm-*, FSL-*) and unlicensed or unknown crates are not listed, so cargo-deny rejects them and a human
@@ -20,6 +18,10 @@
 [advisories]
 version = 2
 yanked = "warn"
+ignore = [
+    { id = "RUSTSEC-2025-0057", reason = "fxhash 0.2.1 is unmaintained (no vulnerability) via scraper 0.20 -> selectors 0.25; no safe upgrade in scraper 0.20" },
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9.10 via sqlx-mysql 0.8 (only used for non-TLS caching_sha2_password RSA handshake; no rsa 0.10 upgrade in sqlx 0.8)" },
+]
 
 [licenses]
 version = 2
@@ -51,6 +53,13 @@ allow = [
     "MPL-2.0",  # allowed but warned about by make deny: modified MPL files must be published under MPL-2.0
     # "OpenSSL",  # only if the tree needs it
 ]
+
+[[licenses.exceptions]]
+crate = "webpki-roots"
+allow = ["CDLA-Permissive-2.0"]
+
+[licenses.private]
+ignore = true
 
 [bans]
 multiple-versions = "warn"

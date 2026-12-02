@@ -10,11 +10,25 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: axum_dsl
     steps:
       - uses: actions/checkout@v4
-      # Ruby comes from .tool-versions; Rust is the stable toolchain (the project pins none).
+        with:
+          path: axum_dsl
+      - uses: actions/checkout@v4
+        with:
+          repository: rajangdavis/r2r-core
+          path: r2r-core
+      - uses: actions/checkout@v4
+        with:
+          repository: rajangdavis/r2r-laws
+          path: r2r-laws
+      # Ruby comes from axum_dsl/.tool-versions; Rust is the stable toolchain (the project pins none).
       - uses: ruby/setup-ruby@v1
         with:
+          working-directory: axum_dsl
           bundler-cache: true
       - uses: dtolnay/rust-toolchain@stable
       # Not `make check`: its check-e2e slice starts the example services and needs a host set up for them,
@@ -23,10 +37,24 @@ jobs:
 
   supply-chain:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: axum_dsl
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: axum_dsl
+      - uses: actions/checkout@v4
+        with:
+          repository: rajangdavis/r2r-core
+          path: r2r-core
+      - uses: actions/checkout@v4
+        with:
+          repository: rajangdavis/r2r-laws
+          path: r2r-laws
       - uses: ruby/setup-ruby@v1
         with:
+          working-directory: axum_dsl
           bundler-cache: true
       - uses: dtolnay/rust-toolchain@stable
       # Installed with cargo rather than rustsec/audit-check or cargo-deny-action: the vetted lockfile

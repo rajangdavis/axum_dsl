@@ -92,7 +92,7 @@ class TestLater < Minitest::Test
         text(json_object("user" => json_object("name" => name), "room" => json_object("id" => 1)))
       end
     RB
-    assert_includes out["src/main.rs"], '::serde_json::json!({ "user": ::serde_json::json!({ "name": name }), "room": ::serde_json::json!({ "id": 1 }) })'
+    assert_includes out["src/main.rs"], '__j.push_str("{\\"user\\":"); __j.push_str("{\\"name\\":"); match &name { Some(__v) => axum_dsl_json_push_str(&mut __j, __v), None => __j.push_str("null") }; __j.push(\'}\'); __j.push_str(",\\"room\\":"); __j.push_str("{\\"id\\":"); axum_dsl_json_push_i64(&mut __j, 1); __j.push(\'}\'); __j.push(\'}\')'
     assert_includes out["Cargo.toml"], 'serde_json = { version = "1", features = ["preserve_order"] }'
   end
 

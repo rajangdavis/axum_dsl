@@ -4,7 +4,11 @@
 $LOAD_PATH.unshift File.expand_path("../lib", __dir__)
 require "optparse"
 require "fileutils"
+require "open3"
 require "axum_dsl"
+require "axum_dsl/generators"
+require "axum_dsl/routes_report"
+require "axum_dsl/credentials"
 
 # axum_dsl check FILE.rb [--format json]       validate only; write nothing
 # axum_dsl build FILE.rb [-o DIR] [--release] [--emit-only]
@@ -17,13 +21,25 @@ require "axum_dsl"
 # axum_dsl FILE.rb -o DIR | --dump-ir | --check   the original form, kept as is
 # axum_dsl rbi FILE... [-o DIR]               write DIR/dsl_helpers.rbi (default sorbet/rbi/axum_dsl): Sorbet signatures for the helpers
 # axum_dsl init NAME [-o DIR] [--force] [--no-bindings]
-#                                              write NAME.axum.rb and a bindings/ folder
+#                                              write NAME.rbst and a bindings/ folder
 # axum_dsl emit-diff FILE.rb (--against DIR | --overlay FILE.json|-) [--summary] [--raw]
 #                                              what a change does to the generated crate, compared in memory (no cargo, nothing written); exit 0 identical, 1 differs, 2 error
 # axum_dsl graph FILE.rb [--why NODE | --impact NODE] [--format json]
 #                                              how the types derive: the graph of what takes its type from what; --why NODE is one derivation, --impact NODE what a change reaches (docs/cli.md)
+# axum_dsl new APP_NAME [-o DIR] [--api] [-d sqlite|mysql] [--force]
+#                                              generate a Rails-tree axum_dsl app
+# axum_dsl generate|g TYPE [NAME] [field:type ...] [-o DIR] [--force]
+#                                              generate model, migration, controller, scaffold, authentication, job, or mailer
+# axum_dsl routes [FILE] [--format json]       print the compiled route table
+# axum_dsl credentials:init|show|set|edit [-e ENV] [-o DIR]
+#                                              manage AES-256-GCM encrypted credentials
+# axum_dsl db:migrate [FILE] [--db PATH]       apply schema.rb / db/migrate/*.sql to SQLite
 # axum_dsl lsp                                 run a language server on stdin/stdout (diagnostics, hover and completion from the compiler)
-SUBCOMMANDS = %w[check build run test schema-check console dev init skill rbi lsp emit-diff graph].freeze
+SUBCOMMANDS = %w[
+  check build run test schema-check console dev init new generate g routes
+  credentials:init credentials:show credentials:set credentials:edit db:migrate
+  skill rbi lsp emit-diff graph
+].freeze
 
 cmd = SUBCOMMANDS.include?(ARGV.first) ? ARGV.shift : nil
 out = nil
@@ -35,6 +51,9 @@ format = "text"
 types = false
 force = false
 no_bindings = false
+api_only = false
+database_adapter = nil
+cred_env = nil
 print_inputs = false
 against = nil
 overlay = nil
@@ -43,6 +62,7 @@ raw = false
 why = nil
 impact = nil
 db = nil
+multi_crate = false
 parser = OptionParser.new do |o|
   o.banner = "usage: axum_dsl check FILE.rb [--format json]\n" \
              "       axum_dsl build FILE.rb [-o DIR] [--release] [--emit-only]\n" \
@@ -51,6 +71,14 @@ parser = OptionParser.new do |o|
              "       axum_dsl schema-check FILE.rb [-o DIR]\n" \
              "       axum_dsl console FILE.rb [-o DIR] [--db PATH]\n" \
              "       axum_dsl dev FILE.rb [-o DIR] [--release]\n" \
+             "       axum_dsl new APP_NAME [-o DIR] [--api] [-d sqlite|mysql] [--force]\n" \
+             "       axum_dsl generate|g TYPE [NAME] [field:type ...] [-o DIR] [--force]\n" \
+             "       axum_dsl routes [FILE] [--format json]\n" \
+             "       axum_dsl credentials:init [-e ENV] [-o DIR] [--force]\n" \
+             "       axum_dsl credentials:show [-e ENV] [-o DIR]\n" \
+             "       axum_dsl credentials:set KEY VALUE [-e ENV] [-o DIR]\n" \
+             "       axum_dsl credentials:edit [-e ENV] [-o DIR]\n" \
+             "       axum_dsl db:migrate [FILE] [--db PATH]\n" \
              "       axum_dsl init NAME [-o DIR] [--force] [--no-bindings]\n" \
              "       axum_dsl skill [-o DIR]\n" \
              "       axum_dsl rbi FILE... [-o DIR]\n" \
@@ -64,8 +92,12 @@ parser = OptionParser.new do |o|
   o.on("--check", "validate only: parse, type-check, report notifications; write nothing") { check = true }
   o.on("--release", "build, run, dev: pass --release to cargo") { release = true }
   o.on("--emit-only", "build: write the crate and stop before cargo") { emit_only = true }
-  o.on("--force", "init: overwrite NAME.axum.rb if it already exists") { force = true }
+  o.on("--workspace", "emit a modular multi-crate Cargo workspace (crates/runtime, crates/db, crates/app)") { multi_crate = true }
+  o.on("--force", "init, new, generate, credentials:init: overwrite existing files") { force = true }
   o.on("--no-bindings", "init: do not create a bindings/ folder") { no_bindings = true }
+  o.on("--api", "new: create an API-only app (skip views, sessions, csrf, and layout)") { api_only = true }
+  o.on("-d", "--database ADAPTER", %w[sqlite mysql], "new: database adapter (sqlite or mysql, default sqlite)") { |v| database_adapter = v }
+  o.on("-e", "--environment ENV", "credentials:*: target environment (config/credentials/ENV.yml.enc)") { |v| cred_env = v }
   o.on("--format FMT", %w[text json], "check: text (default) or json, one document on stdout") { |v| format = v }
   o.on("--types", "check --format json: add `types`, the inferred type of every parameter, local and expression") { types = true }
   o.on("--print-inputs", "print the file paths the compiler read (the DSL file and its use_bindings, rust_file, file, view and asset inputs), one per line, and exit") { print_inputs = true }
@@ -87,16 +119,139 @@ if cmd == "emit-diff" # exit 2 for a usage error, so a caller can tell it from a
     warn parser.to_s
     exit 2
   end
-  exit AxumDsl::EmitDiff.run(root, against: against, overlay: overlay, summary: summary, raw: raw)
+  exit AxumDsl::EmitDiff.run(root, against: against, overlay: overlay, summary: summary, raw: raw, workspace: multi_crate)
 end
 abort parser.to_s if against || overlay || summary || raw
-abort parser.to_s if db && cmd != "console"
+abort parser.to_s if db && !%w[console db:migrate].include?(cmd)
 abort parser.to_s if (why || impact) && (cmd != "graph" || (why && impact))
-if cmd != "init" && (force || no_bindings)
-  abort parser.to_s
+abort parser.to_s if (api_only || database_adapter) && cmd != "new"
+abort parser.to_s if cred_env && !cmd.to_s.start_with?("credentials:")
+abort parser.to_s if no_bindings && cmd != "init"
+abort parser.to_s if force && !%w[init new generate g credentials:init].include?(cmd)
+if cmd == "new"
+  app_name = ARGV.shift
+  abort parser.to_s if app_name.nil? || !ARGV.empty? || dump || check || release || emit_only || format != "text" || print_inputs || types || multi_crate
+  begin
+    res = AxumDsl::Generators.new_app(app_name, out: out, api: api_only, database: database_adapter || "sqlite", force: force)
+    res[:created].each { |p| puts "create  #{p}" }
+  rescue AxumDsl::Generators::Error, SystemCallError => e
+    warn "axum_dsl: #{e.message}"
+    exit 1
+  end
+  exit
+end
+if %w[generate g].include?(cmd)
+  gen_type = ARGV.shift
+  abort parser.to_s if gen_type.nil? || dump || check || release || emit_only || format != "text" || print_inputs || types || multi_crate
+  gen_name = gen_type == "authentication" ? nil : ARGV.shift
+  begin
+    res = AxumDsl::Generators.generate(gen_type, gen_name, ARGV, dir: out || ".", force: force)
+    res[:created].each { |p| puts "create  #{p}" }
+  rescue AxumDsl::Generators::Error, SystemCallError => e
+    warn "axum_dsl: #{e.message}"
+    exit 1
+  end
+  exit
+end
+if cmd == "routes"
+  abort parser.to_s if out || dump || check || release || emit_only || print_inputs || types || multi_crate || ARGV.size > 1
+  target = ARGV.shift
+  if target.nil?
+    target = "config/application.rbst" if File.file?("config/application.rbst")
+    abort "axum_dsl: no FILE given and config/application.rbst not found" if target.nil?
+  end
+  begin
+    puts AxumDsl::RoutesReport.report(target, format: format)
+  rescue AxumDsl::CompileError, SystemCallError => e
+    warn "axum_dsl: #{e.message}"
+    exit 1
+  end
+  exit
+end
+if cmd.to_s.start_with?("credentials:")
+  abort parser.to_s if dump || check || release || emit_only || format != "text" || print_inputs || types || multi_crate
+  cred_dir = out || "."
+  begin
+    case cmd
+    when "credentials:init"
+      abort parser.to_s unless ARGV.empty?
+      res = AxumDsl::Credentials.init(cred_dir, env: cred_env, force: force)
+      puts "create  #{res[:key_path]}"
+      puts "create  #{res[:credentials_path]}"
+    when "credentials:show"
+      abort parser.to_s unless ARGV.empty?
+      print AxumDsl::Credentials.show(cred_dir, env: cred_env)
+    when "credentials:set"
+      abort parser.to_s unless ARGV.size == 2
+      cp = AxumDsl::Credentials.set(cred_dir, ARGV[0], ARGV[1], env: cred_env)
+      puts "update  #{cp}"
+    when "credentials:edit"
+      abort parser.to_s unless ARGV.empty?
+      changed = AxumDsl::Credentials.edit(cred_dir, env: cred_env)
+      puts(changed ? "credentials encrypted and saved" : "no changes")
+    end
+  rescue AxumDsl::Credentials::Error, SystemCallError => e
+    warn "axum_dsl: #{e.message}"
+    exit 1
+  end
+  exit
+end
+if cmd == "db:migrate"
+  abort parser.to_s if out || dump || check || release || emit_only || format != "text" || print_inputs || types || multi_crate || ARGV.size > 1
+  target = ARGV.shift
+  if target.nil?
+    target = "config/application.rbst" if File.file?("config/application.rbst")
+    abort "axum_dsl: no FILE given and config/application.rbst not found" if target.nil?
+  end
+  begin
+    ir = AxumDsl.read(target)
+    db_cfg = ir["database"]
+    abort "axum_dsl: #{target} declares no database" unless db_cfg
+    adapter = db_cfg["adapter"]
+    if adapter != "sqlite"
+      puts "axum_dsl db:migrate: adapter is #{adapter} (automatic SQLite migration skipped). Apply db/migrate/*.sql with your #{adapter} client or start the compiled binary to apply db/schema.rb DDL."
+      exit 0
+    end
+    root = R2rCore::Layout.app_root(R2rCore::Layout::AXUM, target)
+    db_path = db || (db_cfg["env"] && ENV[db_cfg["env"]]) || db_cfg["path"]
+    abort "axum_dsl db:migrate: no SQLite database path configured (pass --db PATH or set #{db_cfg['env']})" if db_path.nil? || db_path.empty?
+    db_path = File.expand_path(db_path, root)
+    unless system("sqlite3", "--version", out: File::NULL, err: File::NULL)
+      warn "axum_dsl db:migrate: `sqlite3` CLI not found in PATH; install sqlite3 or run `axum_dsl run #{target}` which applies migrations on startup"
+      exit 1
+    end
+    FileUtils.mkdir_p(File.dirname(db_path))
+    run_sql = lambda do |sql|
+      _o, err, st = Open3.capture3("sqlite3", db_path, stdin_data: sql)
+      raise SystemCallError, err.strip unless st.success?
+    end
+    run_sql.call("CREATE TABLE IF NOT EXISTS _axum_dsl_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now')));\n")
+    applied_out, _err, st = Open3.capture3("sqlite3", db_path, "SELECT name FROM _axum_dsl_migrations;")
+    applied = st.success? ? applied_out.lines.map(&:strip) : []
+    count = 0
+    if ir["schema_sql"] && !ir["schema_sql"].to_s.strip.empty?
+      run_sql.call(ir["schema_sql"] + "\n")
+      puts "applied db/schema.rb DDL -> #{db_path}"
+    end
+    mig_dir = File.expand_path(ir["migrations"] || "db/migrate", root)
+    Dir.glob(File.join(mig_dir, "*.sql")).sort.each do |mig|
+      name = File.basename(mig)
+      next if applied.include?(name)
+      sql = File.read(mig)
+      escaped = name.gsub("'", "''")
+      run_sql.call("#{sql}\nINSERT OR IGNORE INTO _axum_dsl_migrations (name) VALUES ('#{escaped}');\n")
+      puts "migrated #{name}"
+      count += 1
+    end
+    puts "db:migrate ok (#{count} migration(s) applied to #{db_path})"
+  rescue AxumDsl::CompileError, SystemCallError => e
+    warn "axum_dsl: #{e.message}"
+    exit 1
+  end
+  exit
 end
 if cmd == "lsp" # the language server: LSP on stdin/stdout, nothing else on stdout
-  abort parser.to_s unless ARGV.empty?
+  abort parser.to_s if !ARGV.empty? || multi_crate
   AxumDsl::Lsp::Server.new($stdin, $stdout).run
   exit
 end
@@ -108,19 +263,19 @@ json = format == "json"
 abort parser.to_s if types && !(cmd == "check" && json)
 case cmd
 when "graph"
-  abort parser.to_s if out || dump || check || release || emit_only || print_inputs || types
+  abort parser.to_s if out || dump || check || release || emit_only || print_inputs || types || multi_crate
 when "check"
-  abort parser.to_s if out || dump || check || release || emit_only
+  abort parser.to_s if out || dump || check || release || emit_only || multi_crate
   check = true
 when "build"
   abort parser.to_s if dump || check || json
   out ||= File.join("build", File.basename(file, ".*"))
 when "rbi"
-  abort parser.to_s if dump || check || release || emit_only || json
+  abort parser.to_s if dump || check || release || emit_only || json || multi_crate
 when "skill"
-  abort parser.to_s if dump || check || release || emit_only || json
+  abort parser.to_s if dump || check || release || emit_only || json || multi_crate
 when "init"
-  abort parser.to_s if dump || check || release || emit_only || json
+  abort parser.to_s if dump || check || release || emit_only || json || multi_crate
   out ||= "."
 when "run", "dev", "test", "schema-check", "console"
   abort parser.to_s if dump || check || emit_only || json || (%w[test schema-check console].include?(cmd) && release)
@@ -134,15 +289,16 @@ abort parser.to_s if print_inputs && (json || %w[init skill rbi lsp dev].include
 def init_source(name)
   <<~RUBY
     # typed: true
-    server #{name.inspect}, version: "0.1.0"
-    set :port, 8080
+    application #{name.inspect}, version: "0.1.0" do
+      set :port, 8080
 
-    params :EchoParams do
-      field :message, :string, in: :query, description: "Text to echo back"
-    end
+      params :EchoParams do
+        field :message, :string, in: :query, description: "Text to echo back"
+      end
 
-    get "/echo", params: :EchoParams, description: "Echo the message back" do
-      text(params[:message])
+      get "/echo", params: :EchoParams, description: "Echo the message back" do
+        text(params[:message])
+      end
     end
   RUBY
 end
@@ -160,7 +316,7 @@ def write_crate(ir, file, out, workspace: false)
   # blocked by the old file; the new manifest is recorded only after every file is written.
   AxumDsl::Manifest.prune(out, files.keys)
   files.each do |rel, text|
-    text += "\n[workspace]\n" if workspace && rel == "Cargo.toml"
+    text += "\n[workspace]\n" if workspace && rel == "Cargo.toml" && !text.match?(/^\[workspace\]\s*$/)
     path = File.join(out, rel)
     # A file whose bytes are already there is left alone, so an unchanged Cargo.toml keeps its mtime and
     # a build with the same dependencies does not make cargo look at it again.
@@ -177,9 +333,9 @@ end
 # refuse to move off it. A crate with its own rust_crate (or a binding's `crate`) leaves the vetted set: it is not
 # pinned, cargo runs without --locked, and the warning says so. Answers whether the crate is pinned.
 def pin_crate(ir, out)
-  crates = ir["crates"].to_a
-  unless crates.empty?
-    warn "axum_dsl: rust_crate #{crates.map { |c| c['name'] }.join(', ')} is outside the vetted dependency set, " \
+  unless AxumDsl::Emit.pinned?(ir)
+    unvetted = ir["crates"].to_a.reject { |c| AxumDsl::Emit.vetted_crate?(c) }
+    warn "axum_dsl: rust_crate #{unvetted.map { |c| c['name'] }.join(', ')} is outside the vetted dependency set, " \
          "so dependencies are not pinned and cargo runs without --locked"
     return false
   end
@@ -232,7 +388,7 @@ if cmd == "init"
   end
 
   begin
-    path = File.join(out, "#{name}.axum.rb")
+    path = File.join(out, "#{name}.rbst")
     if File.exist?(path) && !force
       warn "axum_dsl: #{path} already exists; pass --force to overwrite"
       exit 1
@@ -257,7 +413,10 @@ if cmd == "init"
 end
 
 if cmd == "dev"
-  exit AxumDsl::Dev.run(file, out: out, release: release, emit: ->(ir) { write_crate(ir, file, out, workspace: true) })
+  exit AxumDsl::Dev.run(file, out: out, release: release, emit: ->(ir) {
+    ir["workspace"] = true if multi_crate
+    write_crate(ir, file, out, workspace: true)
+  })
 end
 
 if cmd == "graph"
@@ -280,6 +439,7 @@ begin
   collector = AxumDsl::TypeNames::Collector.new(file) if types
   graph = AxumDsl::TypeGraph.new if cmd == "console"
   ir = AxumDsl.read(file, types: collector, graph: graph)
+  ir["workspace"] = true if multi_crate
   if print_inputs
     puts ir["inputs"].uniq
     exit 0

@@ -370,7 +370,8 @@ class TestLogin < Minitest::Test
 
   def test_a_json_object_nests_a_json_object
     rust = main("get \"/x\" do\n  text(json_object(\"a\" => json_object(\"b\" => 1)))\nend\n")
-    assert_includes rust, "::serde_json::json!({ \"a\": ::serde_json::json!({ \"b\": 1 }) }).to_string()"
+    assert_includes rust, "__j.push_str(\"{\\\"a\\\":\"); __j.push_str(\"{\\\"b\\\":\"); axum_dsl_json_push_i64(&mut __j, 1); __j.push('}'); __j.push('}')"
+    refute_includes rust, "::serde_json::json!({"
   end
 
   def test_fetch_metadata_is_a_layer_that_needs_no_tower_http

@@ -94,6 +94,10 @@ static AXUM_DSL_SANITIZED: std::sync::LazyLock<std::sync::RwLock<(std::collectio
 const AXUM_DSL_SANITIZED_MAX: usize = 8 << 20;
 
 fn axum_dsl_sanitize_into(buf: &mut String, html: &str) {
+    if !html.bytes().any(|b| (b < 0x20 && b != b'\n' && b != b'\t') || b >= 0x7f || matches!(b, b'<' | b'>' | b'&')) {
+        buf.push_str(html);
+        return;
+    }
     let cacheable = html.len() <= 64 << 10;
     if cacheable {
         let cache = AXUM_DSL_SANITIZED.read().unwrap_or_else(|p| p.into_inner());

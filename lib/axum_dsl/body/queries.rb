@@ -45,7 +45,7 @@ module AxumDsl
       @raises = {}
       begin
         lines = st.body.flat_map do |s|
-          if s.is_a?(Prism::CallNode) && s.receiver.nil? && (bare_query_call?(s) || cable_call?(s) || s.name == :transaction) ||
+          if bare_query_call?(s) || job_or_mailer_call?(s) || (s.is_a?(Prism::CallNode) && s.receiver.nil? && (cable_call?(s) || s.name == :transaction)) ||
              s.is_a?(Prism::LocalVariableWriteNode) || each_call?(s) || conditional_statement?(s) || route_stmt?(s) || cookie_stmt?(s)
             statement(s, inner_env)
           else
@@ -74,7 +74,18 @@ module AxumDsl
 
     # A bare `execute`/`query` call in statement position: run it for its effect and drop its value. It
     # declares no local, so nothing can be left unread; the call itself still refuses where it may not run.
+    def inline_relation_for(node)
+      node.is_a?(Prism::CallNode) && @flags["inline_relations"]&.[](node)
+    end
+
+    def inline_relation_call(node, env)
+      info = inline_relation_for(node)
+      query_call(node, [], env, lookup: statement_named(info[:name]), bang: info[:bang], given_args: info[:args])
+    end
+
     def bare_query_call?(node)
+      return true if inline_relation_for(node)
+
       node.is_a?(Prism::CallNode) && node.receiver.nil? && (statement_named(node.name) || %i[attach purge].include?(node.name))
     end
 
@@ -88,6 +99,11 @@ module AxumDsl
     def statement_raises!(query, source)
       raises!(:record_not_unique, source) if Db::Unique.risk?(query, @flags["migration_sql"])
       raises!(:record_invalid, source) if query["validate_password"]
+      if query["restrict_checks"]
+        modes = query["restrict_checks"].map { |c| (c["mode"] || c[:mode]).to_s }
+        raises!(:record_invalid, source) if modes.include?("restrict_with_error")
+        raises!(:runtime, source) if modes.include?("restrict_with_exception")
+      end
       raises!(:other, source)
     end
 
@@ -155,6 +171,7 @@ module AxumDsl
     def reject_in_record_method(n)
       what =
         if n.is_a?(Prism::ReturnNode) then "`return`"
+        elsif inline_relation_for(n) then "a relation query (`#{n.slice}`)"
         elsif n.is_a?(Prism::CallNode) && n.receiver.is_a?(Prism::ConstantReadNode) then "a binding or Rust call (`#{n.receiver.name}.#{n.name}`)"
         elsif n.is_a?(Prism::CallNode) && n.receiver.nil?
           nm = n.name.to_s
@@ -181,7 +198,7 @@ module AxumDsl
     #
     # `name!(...)` is Rails' `find_by!` / `find`: the same call on a statement that returns a nilable row, but the row
     # itself, and a nil raises ActiveRecord::RecordNotFound (answered by a `rescue_from`, else Rails' default 404).
-    def query_call(node, args, env, lookup: nil, skip: nil, positional: false, bang: false)
+    def query_call(node, args, env, lookup: nil, skip: nil, positional: false, bang: false, given_args: nil)
       q = lookup || statement_named(node.name) or bad(node, "no statement `#{node.name}`")
       bang ||= !lookup && node.name.to_s.end_with?("!") # a finder (`Room.find`, `Room.find_by!`) passes `bang:` with its lookup
       what = "#{q['kind']} `#{q['name']}`"
@@ -197,7 +214,7 @@ module AxumDsl
       end
       law = @tool.to_s.start_with?("law `")
       bad(node, "#{what} writes to the database; a law may call `query` statements only (it runs against the service's own database, which every law shares)") if law && q["kind"] != "query"
-      bad(node, "#{what} runs in a route, a filter or a `current` body, not in a helper or a binding") unless @route || law || %i[current cable].include?(@kind)
+      bad(node, "#{what} runs in a route, a filter or a `current` body, not in a helper or a binding") unless @route || law || %i[current cable job].include?(@kind)
       bad(node, "#{what} cannot run in the `error` filter: it answers a request that already failed") if @kind == :error
       shape = "#{q['name']}(#{q['args'].map { |n, _| "#{n}: ..." }.join(', ')})"
       # A destroy with dependents is several DELETEs that stand or fall together, so only a transaction may run it.
@@ -205,28 +222,32 @@ module AxumDsl
         bad(node, "#{what} destroys a row and what depends on it with #{q['sqls'].size} statements that must run as one unit, so it is called inside a transaction: " \
                   "`transaction do #{shape} end` (the notice N-DESTROY at its declaration lists the statements)")
       end
-      kwn = positional ? nil : (args.size == 1 && args[0].is_a?(Prism::KeywordHashNode) ? args[0] : nil)
-      bad(node, "#{what} takes keyword arguments only; write `#{shape}`") unless positional || args.empty? || kwn
       names = q["args"].map(&:first)
-      given = {}
-      if positional # a class predicate: `Ban.banned?(ip)`, the arguments in the order of the def's parameters
-        unless args.size == names.size && args.none? { |a| a.is_a?(Prism::KeywordHashNode) || a.is_a?(Prism::SplatNode) }
-          bad(node, "`#{node.receiver.slice}.#{node.name}` takes #{names.size} argument#{names.size == 1 ? "" : "s"} (#{names.join(", ")}), got #{args.size}")
+      if given_args
+        given = given_args
+      else
+        kwn = positional ? nil : (args.size == 1 && args[0].is_a?(Prism::KeywordHashNode) ? args[0] : nil)
+        bad(node, "#{what} takes keyword arguments only; write `#{shape}`") unless positional || args.empty? || kwn
+        given = {}
+        if positional # a class predicate: `Ban.banned?(ip)`, the arguments in the order of the def's parameters
+          unless args.size == names.size && args.none? { |a| a.is_a?(Prism::KeywordHashNode) || a.is_a?(Prism::SplatNode) }
+            bad(node, "`#{node.receiver.slice}.#{node.name}` takes #{names.size} argument#{names.size == 1 ? "" : "s"} (#{names.join(", ")}), got #{args.size}")
+          end
+          names.zip(args) { |n, a| given[n] = a }
         end
-        names.zip(args) { |n, a| given[n] = a }
-      end
-      (kwn ? kwn.elements : []).each do |el|
-        bad(el, "#{what}: arguments are written `name: value`") unless el.is_a?(Prism::AssocNode) && el.key.is_a?(Prism::SymbolNode)
-        key = el.key.unescaped
-        next if key == skip # authenticate_call lowers this one itself
-        if extras.include?(key) # a keyword a callback takes (docs/database.md, "Callbacks"); callback_lines reads it
+        (kwn ? kwn.elements : []).each do |el|
+          bad(el, "#{what}: arguments are written `name: value`") unless el.is_a?(Prism::AssocNode) && el.key.is_a?(Prism::SymbolNode)
+          key = el.key.unescaped
+          next if key == skip # authenticate_call lowers this one itself
+          if extras.include?(key) # a keyword a callback takes (docs/database.md, "Callbacks"); callback_lines reads it
+            bad(el, "duplicate `#{key}:`") if given.key?(key)
+            given[key] = el.value
+            next
+          end
+          bad(el, "#{what} has no argument `#{key}:`#{names.empty? ? ' (it takes none)' : " (it takes: #{names.join(', ')})"}", word: key, from: names) unless names.include?(key)
           bad(el, "duplicate `#{key}:`") if given.key?(key)
           given[key] = el.value
-          next
         end
-        bad(el, "#{what} has no argument `#{key}:`#{names.empty? ? ' (it takes none)' : " (it takes: #{names.join(', ')})"}", word: key, from: names) unless names.include?(key)
-        bad(el, "duplicate `#{key}:`") if given.key?(key)
-        given[key] = el.value
       end
       parts = q["args"].map do |aname, atype|
         arg = given[aname]
@@ -249,7 +270,8 @@ module AxumDsl
           parts = parts.each_with_index.map { |p, i| hashed.include?(names[i]) ? "axum_dsl_bcrypt_digest(&(#{p}), #{blank ? "Some(#{blank})" : "None"})?" : p }
         end
         call = parts.empty? ? "#{Db.on_name(q)}(__tx)" : "#{Db.on_name(q)}(__tx, #{parts.join(', ')})"
-        return ["#{call}?", q["rtype"].to_sym, true]
+        suffix = @flags["database_adapter"] == "mysql" ? ".await?" : "?"
+        return ["#{call}#{suffix}", q["rtype"].to_sym, true]
       end
 
       (@flags["queries_outside"] ||= {})[q["name"]] = true
@@ -328,7 +350,7 @@ module AxumDsl
       bad(node, "`transaction` is a body form: write `transaction do ... end`") unless node.block
       bad(node, "a `transaction` cannot nest: the outer transaction already holds the connection; do the work in one block") if @in_transaction
       bad(node, "`transaction` needs a database; add `database :sqlite, path: \"app.sqlite3\"` (see docs/database.md)") unless @flags["database"]
-      bad(node, "`transaction` runs in a route, a filter or a `current` body, not in a helper or a binding") unless @route || @kind == :current
+      bad(node, "`transaction` runs in a route, a filter or a `current` body, not in a helper or a binding") unless @route || %i[current job].include?(@kind)
       bad(node, "`transaction` cannot run in the `error` filter: it answers a request that already failed") if @kind == :error
       blk = node.block
       bad(blk.parameters, "a `transaction` block takes no parameters") if blk.parameters
@@ -355,7 +377,13 @@ module AxumDsl
       # A string literal local (:str, a `&'static str`) is Copy: the closure takes a copy, and a clone would be a no-op.
       captured = transaction_captures(blk, env).reject { |name| %i[str i64 i32 f64 bool int].include?(env[name]) }
       clones = captured.map { |name| "let #{rname(name)} = #{rname(name)}.clone();" }.join(" ")
-      tx = try_op("db_tx(\"transaction\", move |__tx| { #{lets.join(' ')} Ok(#{final}) }).await")
+      tx_body =
+        if @flags["database_adapter"] == "mysql"
+          "db_tx(\"transaction\", move |__tx: &mut DbTxConn| Box::pin(async move { #{lets.join(' ')} Ok(#{final}) })).await"
+        else
+          "db_tx(\"transaction\", move |__tx| { #{lets.join(' ')} Ok(#{final}) }).await"
+        end
+      tx = try_op(tx_body)
       ["{ #{clones}#{clones.empty? ? '' : ' '}let __out = #{tx}; __out }", type, true]
     end
 
@@ -366,7 +394,7 @@ module AxumDsl
       stmts.filter_map do |n|
         local = n.is_a?(Prism::LocalVariableWriteNode) ? n.name : nil
         call = local ? n.value : n
-        next unless transaction_call?(call) && (q = statement_named(call.name)) && @flags.dig("callbacks", q["name"])
+        next unless call.is_a?(Prism::CallNode) && call.receiver.nil? && transaction_call?(call) && (q = statement_named(call.name)) && @flags.dig("callbacks", q["name"])
 
         @callback_sites[call] = true
         [call, local]
@@ -395,7 +423,8 @@ module AxumDsl
         (@flags["used_queries"] ||= {})[cq["name"]] = true
         (@flags["queries_in_tx"] ||= {})[cq["name"]] = true
         statement_raises!(cq, what)
-        "#{Db.on_name(cq)}(__tx#{parts.empty? ? "" : ", #{parts.join(", ")}"})?;"
+        suffix = @flags["database_adapter"] == "mysql" ? ".await?" : "?"
+        "#{Db.on_name(cq)}(__tx#{parts.empty? ? "" : ", #{parts.join(", ")}"})#{suffix};"
       end
     end
 
@@ -464,6 +493,8 @@ module AxumDsl
 
     # A bare call of a declared query or execute: the only call a transaction block may hold.
     def transaction_call?(n)
+      return true if inline_relation_for(n) && n.block.nil?
+
       n.is_a?(Prism::CallNode) && n.receiver.nil? && n.block.nil? && bare_query_call?(n)
     end
 
@@ -612,6 +643,185 @@ module AxumDsl
       @uses_async = saved_async || made_async
       bad(arg, transaction_arg_message(what, aname, "computes a value that can fail")) if made_fallible || made_async
       r
+    end
+    # ---- RR5 Solid Batteries: durable background jobs & declarative mailers ----
+
+    def job_or_mailer_call?(node)
+      return false unless node.is_a?(Prism::CallNode)
+      return true if mailer_delivery_call?(node)
+      return true if node.receiver.nil? && %i[perform_later perform_later_in mail].include?(node.name)
+
+      return true if node.receiver.is_a?(Prism::ConstantReadNode) && %i[perform_later perform_later_in].include?(node.name)
+
+      node.receiver.is_a?(Prism::ConstantReadNode) && (@flags["mailers"] || {}).key?(node.receiver.name.to_s)
+    end
+
+    def mailer_delivery_call?(node)
+      node.is_a?(Prism::CallNode) &&
+        %i[deliver_now deliver_later].include?(node.name) &&
+        node.receiver.is_a?(Prism::CallNode) &&
+        node.receiver.receiver.is_a?(Prism::ConstantReadNode)
+    end
+
+    def solid_battery_site!(node, what)
+      bad(node, "#{what} cannot run in the `error` filter: it answers a request that already failed") if @kind == :error
+      bad(node, "#{what} cannot run inside a `transaction` block: enqueue or deliver outside the transaction") if @in_transaction
+      return if (@route || %i[cable job].include?(@kind)) && !@helper
+
+      bad(node, "#{what} runs in a route, `before`/`not_found` filter, `later`, `cable`, or `job` body, not in #{@helper ? 'a helper' : "a #{@kind || 'plain'} body"}")
+    end
+
+    def bare_job_enqueue_call(node, args, env, delayed:)
+      verb = delayed ? "perform_later_in" : "perform_later"
+      bad(node, "`#{verb}` takes a job symbol as its first argument, e.g. `#{verb}(:SendDigest, ...)`") if args.empty? || !args[0].is_a?(Prism::SymbolNode)
+      job_enqueue_call(node, args[0].unescaped, args[1..], env, delayed: delayed)
+    end
+
+    def job_enqueue_call(node, job_name, args, env, delayed:)
+      verb = delayed ? "perform_later_in" : "perform_later"
+      what = "job `#{job_name}` (`#{verb}`)"
+      solid_battery_site!(node, what)
+      jobs = @flags["jobs"] || {}
+      spec = jobs[job_name] or
+        bad(node, "unknown job `#{job_name}`#{jobs.empty? ? '' : " (declared: #{jobs.keys.join(', ')})"}", word: job_name, from: jobs.keys)
+      rest = args.dup
+      if delayed
+        bad(node, "`#{verb}` requires a delay in seconds as its first argument") if rest.empty? || rest[0].is_a?(Prism::KeywordHashNode)
+        delay_node = rest.shift
+        delay_val = expr(delay_node, env)
+        delay_code = helper_arg(delay_node, delay_val, :i64, job_name, "delay_secs", what)
+      else
+        delay_code = "0_i64"
+      end
+      kwn = rest.size == 1 && rest[0].is_a?(Prism::KeywordHashNode) ? rest[0] : nil
+      bad(node, "#{what} takes keyword arguments only matching its `args:`") unless rest.empty? || kwn
+      parts = validate_solid_kwargs!(node, what, job_name, spec["args"].to_a, kwn, env)
+      parts << delay_code
+      @uses_async = true
+      @async_reason ||= "enqueues #{what} (line #{node.location.start_line})"
+      @fallible = true
+      raises!(:other, what)
+      fn = Jobs.enqueue_fn_name(job_name)
+      ["#{fn}(#{parts.join(', ')}).await?", :i64, true]
+    end
+
+    def mailer_delivery_expr(node, args, env)
+      mode = node.name
+      bad(node, "`#{mode}` takes no arguments") unless args.empty? && node.block.nil?
+      call_node = node.receiver
+      mname = call_node.receiver.name.to_s
+      ename = call_node.name.to_s
+      what = "mailer `#{mname}.#{ename}.#{mode}`"
+      solid_battery_site!(node, what)
+      mailers = @flags["mailers"] || {}
+      mspec = mailers[mname] or
+        bad(call_node.receiver, "unknown mailer `#{mname}`#{mailers.empty? ? '' : " (declared: #{mailers.keys.join(', ')})"}", word: mname, from: mailers.keys)
+      emails = mspec["emails"] || {}
+      espec = emails[ename] or
+        bad(call_node, "mailer `#{mname}` has no email `#{ename}`#{emails.empty? ? '' : " (declared: #{emails.keys.join(', ')})"}", word: ename, from: emails.keys)
+      call_args_list = call_args(call_node)
+      bad(call_node, "mailer `#{mname}.#{ename}` takes no block") if call_node.block
+      kwn = call_args_list.size == 1 && call_args_list[0].is_a?(Prism::KeywordHashNode) ? call_args_list[0] : nil
+      bad(call_node, "#{what} takes keyword arguments only matching its `args:`") unless call_args_list.empty? || kwn
+      parts = validate_solid_kwargs!(call_node, what, "#{mname}.#{ename}", espec["args"].to_a, kwn, env)
+      @uses_async = true
+      @async_reason ||= "delivers #{what} (line #{node.location.start_line})"
+      @fallible = true
+      raises!(:other, what)
+      if mode == :deliver_now
+        fn = Mailers.deliver_now_fn_name(mname, ename)
+        ["(#{fn}(#{parts.join(', ')}).await? as i64)", :i64, true]
+      else
+        fn = Mailers.deliver_later_fn_name(mname, ename)
+        ["#{fn}(#{parts.join(', ')}).await?", :unit, true]
+      end
+    end
+
+    def validate_solid_kwargs!(node, what, fn_label, spec_args, kwn, env)
+      names = spec_args.map { |a| a["name"] }
+      given = {}
+      (kwn ? kwn.elements : []).each do |el|
+        bad(el, "#{what}: arguments are written `name: value`") unless el.is_a?(Prism::AssocNode) && el.key.is_a?(Prism::SymbolNode)
+        key = el.key.unescaped
+        unless names.include?(key)
+          bad(el, "#{what} has no argument `#{key}:`#{names.empty? ? ' (it takes none)' : " (it takes: #{names.join(', ')})"}", word: key, from: names)
+        end
+        bad(el, "duplicate `#{key}:` in #{what}") if given.key?(key)
+        given[key] = el.value
+      end
+      spec_args.map do |a|
+        aname = a["name"]
+        atype = a["type"]
+        arg = given[aname] or bad(node, "#{what} is missing required argument `#{aname}:`")
+        r = expr(arg, env)
+        helper_arg(arg, r, atype.to_sym, fn_label, aname, what)
+      end
+    end
+
+    def mail_call_outside_email(node)
+      bad(node, "`mail(...)` can only be called inside a `mailer`'s `email` block")
+    end
+
+    # Lowers a `mailer` `email` block: binds block parameters (or declared args), lowers any pure
+    # local variable statements, and compiles the final `mail(to:, subject:, text:, html:, from:)` call.
+    def lower_email(blk, default_from = nil)
+      @body_line = blk.location.start_line
+      names = block_params(blk.parameters)
+      env = names.to_h { |n| [n.to_sym, @types.fetch(n)] }
+      names.each_with_index do |n, i|
+        @declared << [n.to_sym, blk.parameters.parameters.requireds[i], "parameter"]
+        note_decl(blk.parameters.parameters.requireds[i].location, n.to_sym, "parameter", env[n.to_sym])
+      end
+      if blk.parameters.nil? && !@types.empty?
+        @method_names = (@method_names || {}).dup
+        @types.each do |aname, atype|
+          env[aname.to_sym] = atype
+          @method_names[aname] = true
+        end
+      end
+      st = blk.body
+      bad(blk, "empty `email` block; end it with `mail(to:, subject:, text: ...)`") unless st.is_a?(Prism::StatementsNode) && !st.body.empty?
+      init = st.body[0...-1]
+      lets = init.flat_map { |s| statement(s, env) }
+      last = st.body.last
+      unless last.is_a?(Prism::CallNode) && last.receiver.nil? && last.name == :mail && last.block.nil?
+        bad(last, "an `email` block must end with `mail(to:, subject:, text: ..., html: ...)`")
+      end
+      margs = call_args(last)
+      kwn = margs.size == 1 && margs[0].is_a?(Prism::KeywordHashNode) ? margs[0] : nil
+      bad(last, "`mail(...)` takes keyword arguments: `to:`, `subject:`, and `text:` and/or `html:` (optional `from:`)") unless kwn
+      allowed = %w[to subject text html from]
+      given = {}
+      kwn.elements.each do |el|
+        bad(el, "`mail(...)` arguments are written `key: value`") unless el.is_a?(Prism::AssocNode) && el.key.is_a?(Prism::SymbolNode)
+        k = el.key.unescaped
+        bad(el, "`mail(...)` has no option `#{k}:` (allowed: #{allowed.join(', ')})", word: k, from: allowed) unless allowed.include?(k)
+        bad(el, "duplicate `#{k}:` in `mail(...)`") if given.key?(k)
+        given[k] = el.value
+      end
+      bad(last, "`mail(...)` requires `to:`") unless given.key?("to")
+      bad(last, "`mail(...)` requires `subject:`") unless given.key?("subject")
+      bad(last, "`mail(...)` requires at least one of `text:` or `html:`") unless given.key?("text") || given.key?("html")
+      compiled = {}
+      given.each do |k, vnode|
+        r = expr(vnode, env)
+        bad(vnode, "`mail(#{k}:)` must be a string, got #{TypeNames.display(r[1])}") unless %i[str string].include?(r[1])
+        e = unparen(r[0])
+        e = "(#{e}).clone()" if r[1] == :string
+        compiled[k] = lets.empty? ? e : "{ #{lets.join(' ')} #{e} }"
+      end
+      if !compiled.key?("from") && default_from && !default_from.empty?
+        compiled["from"] = AxumDsl.rstr(default_from)
+      end
+      bad(last, "an `email` block cannot be async or fallible") if @uses_async || @fallible
+      reject_unused
+      {
+        "to_expr" => compiled["to"],
+        "subject_expr" => compiled["subject"],
+        "text_expr" => compiled["text"],
+        "html_expr" => compiled["html"],
+        "from_expr" => compiled["from"]
+      }
     end
 
   end
